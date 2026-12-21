@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from starlette.routing import Route
 
 from backend.auth.security import (
     AuthError,
@@ -18,8 +21,11 @@ from backend.auth.security import (
     hash_password,
     verify_password,
 )
+from backend.commerce import service as commerce
+from backend.commerce.service import CommerceError
 from backend.db.store import PostgresStore, Store, StoreError
 from backend.guardrails.checks import normalize_allergens, normalize_diet
+from backend.mcp_server.server import build_mcp_bundle
 
 
 class EvalTokenRequest(BaseModel):
@@ -114,9 +120,22 @@ def _require_user(
 
 
 def create_app(store: Store | None = None) -> FastAPI:
-    """Create the FastAPI application with an injectable Store."""
-    application = FastAPI(title="Twiggy Genie API", version="0.1.0")
-    application.state.store = store if store is not None else PostgresStore()
+    """Create the FastAPI application with an injectable Store and mounted `/mcp`."""
+    resolved_store: Store = store if store is not None else PostgresStore()
+    mcp_bundle = build_mcp_bundle(resolved_store)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        async with mcp_bundle.server.session_manager.run():
+            yield
+
+    application = FastAPI(
+        title="Twiggy Genie API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    application.state.store = resolved_store
+    application.state.mcp_server = mcp_bundle.server
 
     application.add_middleware(
         CORSMiddleware,
@@ -124,6 +143,15 @@ def create_app(store: Store | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Mcp-Session-Id", "Mcp-Protocol-Version"],
+    )
+
+    # Mount /mcp and /mcp/ directly as ASGI Routes so /mcp never 307-redirects to /mcp/.
+    application.router.routes.append(
+        Route("/mcp", endpoint=mcp_bundle.asgi_app, include_in_schema=False)
+    )
+    application.router.routes.append(
+        Route("/mcp/", endpoint=mcp_bundle.asgi_app, include_in_schema=False)
     )
 
     @application.get("/health")
@@ -286,6 +314,79 @@ def create_app(store: Store | None = None) -> FastAPI:
                 detail="User not found.",
             )
         return _public_user(updated)
+
+    # Minimal read-only REST convenience endpoints for the frontend UI (all ordering uses /mcp).
+    @application.get("/api/restaurants")
+    def list_restaurants_read(
+        query: str | None = None,
+        city: str | None = None,
+        cuisine: str | None = None,
+        open_only: bool = False,
+        max_price_band: int | None = None,
+        min_rating: float | None = None,
+        limit: int = 20,
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> dict[str, Any]:
+        return commerce.search_restaurants(
+            repo,
+            user,
+            query=query,
+            city=city,
+            cuisine=cuisine,
+            open_only=open_only,
+            max_price_band=max_price_band,
+            min_rating=min_rating,
+            limit=limit,
+        )
+
+    @application.get("/api/restaurants/{restaurant_id}/menu")
+    def get_menu_read(
+        restaurant_id: str,
+        query: str | None = None,
+        veg_only: bool = False,
+        jain_only: bool = False,
+        max_price: int | None = None,
+        max_spice: int | None = None,
+        diet_safe_only: bool = False,
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> dict[str, Any]:
+        try:
+            return commerce.get_menu(
+                repo,
+                user,
+                restaurant_id=restaurant_id,
+                query=query,
+                veg_only=veg_only,
+                jain_only=jain_only,
+                max_price=max_price,
+                max_spice=max_spice,
+                diet_safe_only=diet_safe_only,
+            )
+        except CommerceError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=exc.message,
+            ) from exc
+
+    @application.get("/api/cart")
+    def get_cart_read(
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> dict[str, Any]:
+        return commerce.view_cart(repo, user)
+
+    @application.get("/api/orders")
+    def list_orders_read(
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> dict[str, Any]:
+        orders = [
+            commerce.track_order(repo, user, o["id"])
+            for o in repo.list_user_orders(user["id"])
+        ]
+        return {"count": len(orders), "orders": orders}
 
     return application
 
