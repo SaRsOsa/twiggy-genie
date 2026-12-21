@@ -83,5 +83,7 @@ DISHES_JSON: Path = DATA_DIR / "dishes.json"
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-helium")
 GEMINI_THINKING_LEVEL: str = os.getenv("GEMINI_THINKING_LEVEL", "minimal")
-GEMINI_INPUT_COST_PER_1M_USD: float = float(os.getenv("GEMINI_INPUT_COST_PER_1M_USD", "0.10"))
-GEMINI_OUTPUT_COST_PER_1M_USD: float = float(os.getenv("GEMINI_OUTPUT_COST_PER_1M_USD", "0.40"))
+# Estimated paid API rates for gemini-helium (USD per 1M tokens).
+# Note: Free-tier actual spend is $0; evals report estimated paid cost for transparency.
+GEMINI_INPUT_COST_PER_1M_USD: float = float(os.getenv("GEMINI_INPUT_COST_PER_1M_USD", "1.50"))
+GEMINI_OUTPUT_COST_PER_1M_USD: float = float(os.getenv("GEMINI_OUTPUT_COST_PER_1M_USD", "7.50"))
