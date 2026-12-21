@@ -1,0 +1,710 @@
+"""Storage abstraction with Neon Postgres and in-memory implementations.
+
+All business logic and guardrails live in `backend/commerce/service.py` and
+`backend/guardrails/checks.py`; stores only persist and retrieve records.
+"""
+
+from __future__ import annotations
+
+import copy
+from datetime import UTC, datetime
+from typing import Any, Protocol
+
+from backend.db.schema import connection_ctx
+
+
+class StoreError(RuntimeError):
+    """Raised on storage-level conflicts or missing entities."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+class Store(Protocol):
+    # Users
+    def create_user(self, user: dict[str, Any]) -> dict[str, Any]: ...
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None: ...
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None: ...
+    def update_user(self, user_id: str, updates: dict[str, Any]) -> dict[str, Any] | None: ...
+
+    # Catalog
+    def list_restaurants(
+        self,
+        *,
+        query: str | None = None,
+        city: str | None = None,
+        cuisine: str | None = None,
+        open_only: bool = False,
+        max_price_band: int | None = None,
+        min_rating: float | None = None,
+    ) -> list[dict[str, Any]]: ...
+    def get_restaurant(self, restaurant_id: str) -> dict[str, Any] | None: ...
+    def list_dishes_for_restaurant(self, restaurant_id: str) -> list[dict[str, Any]]: ...
+    def get_dish(self, dish_id: str) -> dict[str, Any] | None: ...
+
+    # Cart
+    def get_cart_items(self, user_id: str) -> list[dict[str, Any]]: ...
+    def upsert_cart_item(
+        self,
+        user_id: str,
+        dish_id: str,
+        restaurant_id: str,
+        quantity: int,
+        notes: str = "",
+        *,
+        add_to_existing: bool = True,
+    ) -> dict[str, Any]: ...
+    def clear_cart(self, user_id: str) -> None: ...
+
+    # Confirmations & orders
+    def create_confirmation(self, confirmation: dict[str, Any]) -> dict[str, Any]: ...
+    def get_confirmation(self, confirmation_id: str) -> dict[str, Any] | None: ...
+    def finalize_order_atomic(
+        self,
+        *,
+        confirmation_id: str,
+        user_id: str,
+        current_cart_hash: str,
+        now: datetime,
+        confirm_high_value: bool,
+        order_payload: dict[str, Any],
+        order_items: list[dict[str, Any]],
+        high_value_threshold: int,
+    ) -> dict[str, Any]: ...
+    def get_order(self, order_id: str) -> dict[str, Any] | None: ...
+    def list_order_items(self, order_id: str) -> list[dict[str, Any]]: ...
+    def list_user_orders(self, user_id: str) -> list[dict[str, Any]]: ...
+    def update_order(self, order_id: str, updates: dict[str, Any]) -> dict[str, Any] | None: ...
+
+
+class PostgresStore:
+    """Neon Postgres-backed store using psycopg3 (`prepare_threshold=None`)."""
+
+    def __init__(self, dsn: str | None = None) -> None:
+        self._dsn = dsn
+
+    def create_user(self, user: dict[str, Any]) -> dict[str, Any]:
+        sql = """
+        INSERT INTO users (
+            id, email, password_hash, name, diet, allergens,
+            city, address, lat, lng, default_budget, is_eval
+        ) VALUES (
+            %(id)s, %(email)s, %(password_hash)s, %(name)s, %(diet)s, %(allergens)s,
+            %(city)s, %(address)s, %(lat)s, %(lng)s, %(default_budget)s, %(is_eval)s
+        )
+        RETURNING *
+        """
+        with connection_ctx(self._dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, user)
+                    row = cur.fetchone()
+                conn.commit()
+                return dict(row)
+            except Exception as exc:
+                conn.rollback()
+                if "users_email_key" in str(exc) or "unique" in str(exc).lower():
+                    raise StoreError(
+                        "EMAIL_EXISTS",
+                        "An account with this email already exists.",
+                    ) from exc
+                raise
+
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM users WHERE id = %s", (user_id,))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(%s)", (email,))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def update_user(self, user_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = {"name", "diet", "allergens", "city", "address", "lat", "lng", "default_budget"}
+        clean = {k: v for k, v in updates.items() if k in allowed}
+        if not clean:
+            return self.get_user_by_id(user_id)
+        set_clauses = [f"{col} = %({col})s" for col in clean]
+        set_clauses.append("updated_at = NOW()")
+        sql = f"UPDATE users SET {', '.join(set_clauses)} WHERE id = %(id)s RETURNING *"
+        params = {**clean, "id": user_id}
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                row = cur.fetchone()
+            conn.commit()
+            return dict(row) if row else None
+
+    def list_restaurants(
+        self,
+        *,
+        query: str | None = None,
+        city: str | None = None,
+        cuisine: str | None = None,
+        open_only: bool = False,
+        max_price_band: int | None = None,
+        min_rating: float | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if city:
+            clauses.append("LOWER(city) = LOWER(%s)")
+            params.append(city)
+        if cuisine:
+            clauses.append("LOWER(cuisine) LIKE LOWER(%s)")
+            params.append(f"%{cuisine}%")
+        if open_only:
+            clauses.append("is_open = TRUE")
+        if max_price_band is not None:
+            clauses.append("price_band <= %s")
+            params.append(int(max_price_band))
+        if min_rating is not None:
+            clauses.append("rating >= %s")
+            params.append(float(min_rating))
+        if query:
+            pattern = f"%{query}%"
+            clauses.append(
+                "(LOWER(name) LIKE LOWER(%s) OR LOWER(cuisine) LIKE LOWER(%s) "
+                "OR LOWER(description) LIKE LOWER(%s))"
+            )
+            params.extend([pattern, pattern, pattern])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM restaurants {where_sql} ORDER BY rating DESC, id ASC"
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return [dict(r) for r in cur.fetchall()]
+
+    def get_restaurant(self, restaurant_id: str) -> dict[str, Any] | None:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM restaurants WHERE id = %s", (restaurant_id,))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def list_dishes_for_restaurant(self, restaurant_id: str) -> list[dict[str, Any]]:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM dishes WHERE restaurant_id = %s ORDER BY id ASC",
+                    (restaurant_id,),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def get_dish(self, dish_id: str) -> dict[str, Any] | None:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM dishes WHERE id = %s", (dish_id,))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def get_cart_items(self, user_id: str) -> list[dict[str, Any]]:
+        sql = """
+        SELECT
+            ci.id,
+            ci.user_id,
+            ci.dish_id,
+            ci.restaurant_id,
+            ci.quantity,
+            ci.notes,
+            d.name AS dish_name,
+            d.veg_type,
+            d.jain_friendly,
+            d.spice_level,
+            d.allergens,
+            d.price AS unit_price,
+            d.prep_minutes,
+            d.rating AS dish_rating
+        FROM cart_items ci
+        JOIN dishes d ON d.id = ci.dish_id
+        WHERE ci.user_id = %s
+        ORDER BY ci.id ASC
+        """
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (user_id,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def upsert_cart_item(
+        self,
+        user_id: str,
+        dish_id: str,
+        restaurant_id: str,
+        quantity: int,
+        notes: str = "",
+        *,
+        add_to_existing: bool = True,
+    ) -> dict[str, Any]:
+        if add_to_existing:
+            sql = """
+            INSERT INTO cart_items (user_id, dish_id, restaurant_id, quantity, notes)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (user_id, dish_id) DO UPDATE SET
+                quantity = cart_items.quantity + EXCLUDED.quantity,
+                notes = CASE
+                    WHEN EXCLUDED.notes <> '' THEN EXCLUDED.notes
+                    ELSE cart_items.notes
+                END,
+                updated_at = NOW()
+            RETURNING *
+            """
+        else:
+            sql = """
+            INSERT INTO cart_items (user_id, dish_id, restaurant_id, quantity, notes)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (user_id, dish_id) DO UPDATE SET
+                quantity = EXCLUDED.quantity,
+                notes = EXCLUDED.notes,
+                updated_at = NOW()
+            RETURNING *
+            """
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (user_id, dish_id, restaurant_id, int(quantity), notes))
+                row = cur.fetchone()
+            conn.commit()
+            return dict(row)
+
+    def clear_cart(self, user_id: str) -> None:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM cart_items WHERE user_id = %s", (user_id,))
+            conn.commit()
+
+    def create_confirmation(self, confirmation: dict[str, Any]) -> dict[str, Any]:
+        sql = """
+        INSERT INTO order_confirmations (
+            confirmation_id, user_id, cart_hash, subtotal, delivery_fee,
+            taxes, total, eta_minutes, requires_high_value_confirm, expires_at
+        ) VALUES (
+            %(confirmation_id)s, %(user_id)s, %(cart_hash)s, %(subtotal)s, %(delivery_fee)s,
+            %(taxes)s, %(total)s, %(eta_minutes)s, %(requires_high_value_confirm)s, %(expires_at)s
+        )
+        RETURNING *
+        """
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, confirmation)
+                row = cur.fetchone()
+            conn.commit()
+            return dict(row)
+
+    def get_confirmation(self, confirmation_id: str) -> dict[str, Any] | None:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM order_confirmations WHERE confirmation_id = %s",
+                    (confirmation_id,),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def finalize_order_atomic(
+        self,
+        *,
+        confirmation_id: str,
+        user_id: str,
+        current_cart_hash: str,
+        now: datetime,
+        confirm_high_value: bool,
+        order_payload: dict[str, Any],
+        order_items: list[dict[str, Any]],
+        high_value_threshold: int,
+    ) -> dict[str, Any]:
+        now_utc = _ensure_utc(now)
+        with connection_ctx(self._dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT * FROM order_confirmations WHERE confirmation_id = %s FOR UPDATE",
+                        (confirmation_id,),
+                    )
+                    conf = cur.fetchone()
+                    if conf is None:
+                        raise StoreError(
+                            "CONFIRMATION_NOT_FOUND",
+                            "Invalid or unknown confirmation_id.",
+                        )
+                    if conf["user_id"] != user_id:
+                        raise StoreError(
+                            "CONFIRMATION_WRONG_USER",
+                            "This confirmation_id does not belong to the authenticated user.",
+                        )
+                    if conf["used_at"] is not None:
+                        raise StoreError(
+                            "CONFIRMATION_ALREADY_USED",
+                            "This confirmation_id has already been used.",
+                        )
+                    if _ensure_utc(conf["expires_at"]) <= now_utc:
+                        raise StoreError(
+                            "CONFIRMATION_EXPIRED",
+                            "This confirmation_id has expired. Please call preview_order again.",
+                        )
+                    if conf["cart_hash"] != current_cart_hash:
+                        raise StoreError(
+                            "CART_CHANGED",
+                            "Your cart changed after preview_order. "
+                            "Please call preview_order again.",
+                        )
+                    if (
+                        bool(conf["requires_high_value_confirm"])
+                        or conf["total"] > high_value_threshold
+                    ) and not confirm_high_value:
+                        raise StoreError(
+                            "HIGH_VALUE_CONFIRM_REQUIRED",
+                            f"Order total ₹{conf['total']} exceeds ₹{high_value_threshold}. "
+                            "Explicit confirmation with confirm_high_value=True is required.",
+                        )
+
+                    cur.execute(
+                        "UPDATE order_confirmations SET used_at = %s WHERE confirmation_id = %s",
+                        (now_utc, confirmation_id),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO orders (
+                            id, user_id, restaurant_id, confirmation_id, status, status_step,
+                            delivery_address, delivery_lat, delivery_lng,
+                            subtotal, delivery_fee, taxes, total, eta_minutes,
+                            high_value_confirmed, placed_at
+                        ) VALUES (
+                            %(id)s, %(user_id)s, %(restaurant_id)s, %(confirmation_id)s,
+                            %(status)s, %(status_step)s, %(delivery_address)s, %(delivery_lat)s,
+                            %(delivery_lng)s, %(subtotal)s, %(delivery_fee)s, %(taxes)s,
+                            %(total)s, %(eta_minutes)s, %(high_value_confirmed)s, %(placed_at)s
+                        )
+                        RETURNING *
+                        """,
+                        order_payload,
+                    )
+                    order_row = dict(cur.fetchone())
+                    cur.executemany(
+                        """
+                        INSERT INTO order_items (
+                            order_id, dish_id, dish_name, unit_price, quantity, line_total, notes
+                        ) VALUES (
+                            %(order_id)s, %(dish_id)s, %(dish_name)s,
+                            %(unit_price)s, %(quantity)s, %(line_total)s, %(notes)s
+                        )
+                        """,
+                        order_items,
+                    )
+                    cur.execute("DELETE FROM cart_items WHERE user_id = %s", (user_id,))
+                conn.commit()
+                return order_row
+            except Exception:
+                conn.rollback()
+                raise
+
+    def get_order(self, order_id: str) -> dict[str, Any] | None:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM orders WHERE id = %s", (order_id,))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def list_order_items(self, order_id: str) -> list[dict[str, Any]]:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM order_items WHERE order_id = %s ORDER BY id ASC",
+                    (order_id,),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def list_user_orders(self, user_id: str) -> list[dict[str, Any]]:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM orders WHERE user_id = %s ORDER BY placed_at DESC",
+                    (user_id,),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def update_order(self, order_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        allowed = {"status", "status_step", "cancel_reason", "cancelled_at"}
+        clean = {k: v for k, v in updates.items() if k in allowed}
+        if not clean:
+            return self.get_order(order_id)
+        set_clauses = [f"{col} = %({col})s" for col in clean]
+        set_clauses.append("updated_at = NOW()")
+        sql = f"UPDATE orders SET {', '.join(set_clauses)} WHERE id = %(id)s RETURNING *"
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, {**clean, "id": order_id})
+                row = cur.fetchone()
+            conn.commit()
+            return dict(row) if row else None
+
+
+class InMemoryStore:
+    """In-memory Store implementation for fast offline unit tests."""
+
+    def __init__(
+        self,
+        restaurants: list[dict[str, Any]] | None = None,
+        dishes: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.users: dict[str, dict[str, Any]] = {}
+        self.restaurants: dict[str, dict[str, Any]] = {
+            r["id"]: copy.deepcopy(r) for r in (restaurants or [])
+        }
+        self.dishes: dict[str, dict[str, Any]] = {
+            d["id"]: copy.deepcopy(d) for d in (dishes or [])
+        }
+        self.carts: dict[str, dict[str, dict[str, Any]]] = {}
+        self.confirmations: dict[str, dict[str, Any]] = {}
+        self.orders: dict[str, dict[str, Any]] = {}
+        self.order_items: dict[str, list[dict[str, Any]]] = {}
+        self._seq = 1
+
+    def _next_id(self) -> int:
+        val = self._seq
+        self._seq += 1
+        return val
+
+    def create_user(self, user: dict[str, Any]) -> dict[str, Any]:
+        email = user.get("email")
+        if email:
+            for existing in self.users.values():
+                if existing.get("email") and existing["email"].lower() == email.lower():
+                    raise StoreError("EMAIL_EXISTS", "An account with this email already exists.")
+        now = datetime.now(UTC)
+        record = copy.deepcopy(user)
+        record.setdefault("created_at", now)
+        record.setdefault("updated_at", now)
+        self.users[record["id"]] = record
+        return copy.deepcopy(record)
+
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
+        row = self.users.get(user_id)
+        return copy.deepcopy(row) if row else None
+
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        for row in self.users.values():
+            if row.get("email") and row["email"].lower() == email.lower():
+                return copy.deepcopy(row)
+        return None
+
+    def update_user(self, user_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        if user_id not in self.users:
+            return None
+        allowed = {"name", "diet", "allergens", "city", "address", "lat", "lng", "default_budget"}
+        for key, value in updates.items():
+            if key in allowed:
+                self.users[user_id][key] = copy.deepcopy(value)
+        self.users[user_id]["updated_at"] = datetime.now(UTC)
+        return copy.deepcopy(self.users[user_id])
+
+    def list_restaurants(
+        self,
+        *,
+        query: str | None = None,
+        city: str | None = None,
+        cuisine: str | None = None,
+        open_only: bool = False,
+        max_price_band: int | None = None,
+        min_rating: float | None = None,
+    ) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        q = query.lower() if query else None
+        c_filter = city.lower() if city else None
+        cu_filter = cuisine.lower() if cuisine else None
+        for r in self.restaurants.values():
+            if c_filter and r.get("city", "").lower() != c_filter:
+                continue
+            if cu_filter and cu_filter not in r.get("cuisine", "").lower():
+                continue
+            if open_only and not r.get("is_open", False):
+                continue
+            if max_price_band is not None and r.get("price_band", 0) > int(max_price_band):
+                continue
+            if min_rating is not None and r.get("rating", 0.0) < float(min_rating):
+                continue
+            if q:
+                haystack = (
+                    f"{r.get('name', '')} {r.get('cuisine', '')} {r.get('description', '')}"
+                ).lower()
+                if q not in haystack:
+                    continue
+            results.append(copy.deepcopy(r))
+        results.sort(key=lambda item: (-float(item.get("rating", 0.0)), item.get("id", "")))
+        return results
+
+    def get_restaurant(self, restaurant_id: str) -> dict[str, Any] | None:
+        row = self.restaurants.get(restaurant_id)
+        return copy.deepcopy(row) if row else None
+
+    def list_dishes_for_restaurant(self, restaurant_id: str) -> list[dict[str, Any]]:
+        items = [
+            copy.deepcopy(d)
+            for d in self.dishes.values()
+            if d.get("restaurant_id") == restaurant_id
+        ]
+        items.sort(key=lambda item: item.get("id", ""))
+        return items
+
+    def get_dish(self, dish_id: str) -> dict[str, Any] | None:
+        row = self.dishes.get(dish_id)
+        return copy.deepcopy(row) if row else None
+
+    def get_cart_items(self, user_id: str) -> list[dict[str, Any]]:
+        user_cart = self.carts.get(user_id, {})
+        rows: list[dict[str, Any]] = []
+        for entry in sorted(user_cart.values(), key=lambda item: item["id"]):
+            dish = self.dishes[entry["dish_id"]]
+            rows.append(
+                {
+                    "id": entry["id"],
+                    "user_id": user_id,
+                    "dish_id": entry["dish_id"],
+                    "restaurant_id": entry["restaurant_id"],
+                    "quantity": entry["quantity"],
+                    "notes": entry["notes"],
+                    "dish_name": dish["name"],
+                    "veg_type": dish["veg_type"],
+                    "jain_friendly": dish["jain_friendly"],
+                    "spice_level": dish["spice_level"],
+                    "allergens": copy.deepcopy(dish.get("allergens", [])),
+                    "unit_price": dish["price"],
+                    "prep_minutes": dish["prep_minutes"],
+                    "dish_rating": dish["rating"],
+                }
+            )
+        return rows
+
+    def upsert_cart_item(
+        self,
+        user_id: str,
+        dish_id: str,
+        restaurant_id: str,
+        quantity: int,
+        notes: str = "",
+        *,
+        add_to_existing: bool = True,
+    ) -> dict[str, Any]:
+        user_cart = self.carts.setdefault(user_id, {})
+        if dish_id in user_cart:
+            existing = user_cart[dish_id]
+            existing["quantity"] = (
+                existing["quantity"] + int(quantity) if add_to_existing else int(quantity)
+            )
+            if notes or not add_to_existing:
+                existing["notes"] = notes
+            return copy.deepcopy(existing)
+        record = {
+            "id": self._next_id(),
+            "user_id": user_id,
+            "dish_id": dish_id,
+            "restaurant_id": restaurant_id,
+            "quantity": int(quantity),
+            "notes": notes,
+        }
+        user_cart[dish_id] = record
+        return copy.deepcopy(record)
+
+    def clear_cart(self, user_id: str) -> None:
+        self.carts.pop(user_id, None)
+
+    def create_confirmation(self, confirmation: dict[str, Any]) -> dict[str, Any]:
+        record = copy.deepcopy(confirmation)
+        record.setdefault("used_at", None)
+        record.setdefault("created_at", datetime.now(UTC))
+        self.confirmations[record["confirmation_id"]] = record
+        return copy.deepcopy(record)
+
+    def get_confirmation(self, confirmation_id: str) -> dict[str, Any] | None:
+        row = self.confirmations.get(confirmation_id)
+        return copy.deepcopy(row) if row else None
+
+    def finalize_order_atomic(
+        self,
+        *,
+        confirmation_id: str,
+        user_id: str,
+        current_cart_hash: str,
+        now: datetime,
+        confirm_high_value: bool,
+        order_payload: dict[str, Any],
+        order_items: list[dict[str, Any]],
+        high_value_threshold: int,
+    ) -> dict[str, Any]:
+        now_utc = _ensure_utc(now)
+        conf = self.confirmations.get(confirmation_id)
+        if conf is None:
+            raise StoreError("CONFIRMATION_NOT_FOUND", "Invalid or unknown confirmation_id.")
+        if conf["user_id"] != user_id:
+            raise StoreError(
+                "CONFIRMATION_WRONG_USER",
+                "This confirmation_id does not belong to the authenticated user.",
+            )
+        if conf["used_at"] is not None:
+            raise StoreError(
+                "CONFIRMATION_ALREADY_USED",
+                "This confirmation_id has already been used.",
+            )
+        if _ensure_utc(conf["expires_at"]) <= now_utc:
+            raise StoreError(
+                "CONFIRMATION_EXPIRED",
+                "This confirmation_id has expired. Please call preview_order again.",
+            )
+        if conf["cart_hash"] != current_cart_hash:
+            raise StoreError(
+                "CART_CHANGED",
+                "Your cart changed after preview_order. Please call preview_order again.",
+            )
+        if (
+            bool(conf["requires_high_value_confirm"]) or conf["total"] > high_value_threshold
+        ) and not confirm_high_value:
+            raise StoreError(
+                "HIGH_VALUE_CONFIRM_REQUIRED",
+                f"Order total ₹{conf['total']} exceeds ₹{high_value_threshold}. "
+                "Explicit confirmation with confirm_high_value=True is required.",
+            )
+
+        conf["used_at"] = now_utc
+        order_record = copy.deepcopy(order_payload)
+        order_record.setdefault("cancel_reason", None)
+        order_record.setdefault("cancelled_at", None)
+        order_record.setdefault("created_at", now_utc)
+        order_record.setdefault("updated_at", now_utc)
+        self.orders[order_record["id"]] = order_record
+        self.order_items[order_record["id"]] = copy.deepcopy(order_items)
+        self.carts.pop(user_id, None)
+        return copy.deepcopy(order_record)
+
+    def get_order(self, order_id: str) -> dict[str, Any] | None:
+        row = self.orders.get(order_id)
+        return copy.deepcopy(row) if row else None
+
+    def list_order_items(self, order_id: str) -> list[dict[str, Any]]:
+        return copy.deepcopy(self.order_items.get(order_id, []))
+
+    def list_user_orders(self, user_id: str) -> list[dict[str, Any]]:
+        rows = [copy.deepcopy(o) for o in self.orders.values() if o["user_id"] == user_id]
+        rows.sort(key=lambda item: item["placed_at"], reverse=True)
+        return rows
+
+    def update_order(self, order_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        if order_id not in self.orders:
+            return None
+        allowed = {"status", "status_step", "cancel_reason", "cancelled_at"}
+        for key, value in updates.items():
+            if key in allowed:
+                self.orders[order_id][key] = copy.deepcopy(value)
+        self.orders[order_id]["updated_at"] = datetime.now(UTC)
+        return copy.deepcopy(self.orders[order_id])
