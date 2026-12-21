@@ -7,6 +7,8 @@ All business logic and guardrails live in `backend/commerce/service.py` and
 from __future__ import annotations
 
 import copy
+import json
+import uuid
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -83,6 +85,35 @@ class Store(Protocol):
     def list_order_items(self, order_id: str) -> list[dict[str, Any]]: ...
     def list_user_orders(self, user_id: str) -> list[dict[str, Any]]: ...
     def update_order(self, order_id: str, updates: dict[str, Any]) -> dict[str, Any] | None: ...
+
+    # Chat sessions & messages
+    def get_or_create_chat_session(
+        self,
+        user_id: str,
+        session_id: str | None = None,
+    ) -> dict[str, Any]: ...
+    def update_chat_session(
+        self,
+        session_id: str,
+        updates: dict[str, Any],
+    ) -> dict[str, Any] | None: ...
+    def append_chat_message(
+        self,
+        session_id: str,
+        user_id: str,
+        role: str,
+        content: str,
+        *,
+        tool_calls: list[dict[str, Any]] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    def list_chat_messages(
+        self,
+        user_id: str,
+        session_id: str | None = None,
+        *,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]: ...
 
 
 class PostgresStore:
@@ -450,6 +481,152 @@ class PostgresStore:
             conn.commit()
             return dict(row) if row else None
 
+    def get_or_create_chat_session(
+        self,
+        user_id: str,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                if session_id:
+                    cur.execute(
+                        "SELECT * FROM chat_sessions WHERE id = %s AND user_id = %s",
+                        (session_id, user_id),
+                    )
+                    existing = cur.fetchone()
+                    if existing:
+                        return dict(existing)
+                    new_id = session_id
+                else:
+                    cur.execute(
+                        "SELECT * FROM chat_sessions WHERE user_id = %s "
+                        "ORDER BY updated_at DESC LIMIT 1",
+                        (user_id,),
+                    )
+                    latest = cur.fetchone()
+                    if latest:
+                        return dict(latest)
+                    new_id = f"CHT-{uuid.uuid4().hex[:12].upper()}"
+
+                cur.execute(
+                    """
+                    INSERT INTO chat_sessions (id, user_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT (id) DO NOTHING
+                    RETURNING *
+                    """,
+                    (new_id, user_id),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    cur.execute("SELECT * FROM chat_sessions WHERE id = %s", (new_id,))
+                    row = cur.fetchone()
+            conn.commit()
+            return dict(row)
+
+    def update_chat_session(
+        self,
+        session_id: str,
+        updates: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        allowed = {
+            "title",
+            "pending_confirmation_id",
+            "pending_total",
+            "pending_requires_high_value",
+            "high_value_ack_confirmation_id",
+        }
+        clean = {k: v for k, v in updates.items() if k in allowed}
+        if not clean:
+            with connection_ctx(self._dsn) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM chat_sessions WHERE id = %s", (session_id,))
+                    row = cur.fetchone()
+                    return dict(row) if row else None
+        set_clauses = [f"{col} = %({col})s" for col in clean]
+        set_clauses.append("updated_at = NOW()")
+        sql = f"UPDATE chat_sessions SET {', '.join(set_clauses)} WHERE id = %(id)s RETURNING *"
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, {**clean, "id": session_id})
+                row = cur.fetchone()
+            conn.commit()
+            return dict(row) if row else None
+
+    def append_chat_message(
+        self,
+        session_id: str,
+        user_id: str,
+        role: str,
+        content: str,
+        *,
+        tool_calls: list[dict[str, Any]] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO chat_messages (
+                        session_id, user_id, role, content, tool_calls, metadata
+                    ) VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb)
+                    RETURNING *
+                    """,
+                    (
+                        session_id,
+                        user_id,
+                        role,
+                        content,
+                        json.dumps(tool_calls or [], ensure_ascii=False, default=str),
+                        json.dumps(metadata or {}, ensure_ascii=False, default=str),
+                    ),
+                )
+                row = cur.fetchone()
+                cur.execute(
+                    "UPDATE chat_sessions SET updated_at = NOW() WHERE id = %s",
+                    (session_id,),
+                )
+            conn.commit()
+            return dict(row)
+
+    def list_chat_messages(
+        self,
+        user_id: str,
+        session_id: str | None = None,
+        *,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        bounded = max(1, min(int(limit), 200))
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                if session_id:
+                    cur.execute(
+                        """
+                        SELECT * FROM (
+                            SELECT * FROM chat_messages
+                            WHERE user_id = %s AND session_id = %s
+                            ORDER BY id DESC
+                            LIMIT %s
+                        ) recent
+                        ORDER BY id ASC
+                        """,
+                        (user_id, session_id, bounded),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT * FROM (
+                            SELECT * FROM chat_messages
+                            WHERE user_id = %s
+                            ORDER BY id DESC
+                            LIMIT %s
+                        ) recent
+                        ORDER BY id ASC
+                        """,
+                        (user_id, bounded),
+                    )
+                return [dict(r) for r in cur.fetchall()]
+
 
 class InMemoryStore:
     """In-memory Store implementation for fast offline unit tests."""
@@ -470,6 +647,8 @@ class InMemoryStore:
         self.confirmations: dict[str, dict[str, Any]] = {}
         self.orders: dict[str, dict[str, Any]] = {}
         self.order_items: dict[str, list[dict[str, Any]]] = {}
+        self.chat_sessions: dict[str, dict[str, Any]] = {}
+        self.chat_messages: list[dict[str, Any]] = []
         self._seq = 1
 
     def _next_id(self) -> int:
@@ -708,3 +887,98 @@ class InMemoryStore:
                 self.orders[order_id][key] = copy.deepcopy(value)
         self.orders[order_id]["updated_at"] = datetime.now(UTC)
         return copy.deepcopy(self.orders[order_id])
+
+    def get_or_create_chat_session(
+        self,
+        user_id: str,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        if session_id:
+            existing = self.chat_sessions.get(session_id)
+            if existing and existing["user_id"] == user_id:
+                return copy.deepcopy(existing)
+            new_id = session_id
+        else:
+            user_sessions = [
+                s for s in self.chat_sessions.values() if s["user_id"] == user_id
+            ]
+            if user_sessions:
+                user_sessions.sort(key=lambda s: s["updated_at"], reverse=True)
+                return copy.deepcopy(user_sessions[0])
+            new_id = f"CHT-{uuid.uuid4().hex[:12].upper()}"
+
+        now = datetime.now(UTC)
+        record = {
+            "id": new_id,
+            "user_id": user_id,
+            "title": "New order chat",
+            "pending_confirmation_id": None,
+            "pending_total": None,
+            "pending_requires_high_value": False,
+            "high_value_ack_confirmation_id": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.chat_sessions[new_id] = record
+        return copy.deepcopy(record)
+
+    def update_chat_session(
+        self,
+        session_id: str,
+        updates: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if session_id not in self.chat_sessions:
+            return None
+        allowed = {
+            "title",
+            "pending_confirmation_id",
+            "pending_total",
+            "pending_requires_high_value",
+            "high_value_ack_confirmation_id",
+        }
+        for key, value in updates.items():
+            if key in allowed:
+                self.chat_sessions[session_id][key] = copy.deepcopy(value)
+        self.chat_sessions[session_id]["updated_at"] = datetime.now(UTC)
+        return copy.deepcopy(self.chat_sessions[session_id])
+
+    def append_chat_message(
+        self,
+        session_id: str,
+        user_id: str,
+        role: str,
+        content: str,
+        *,
+        tool_calls: list[dict[str, Any]] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        record = {
+            "id": self._next_id(),
+            "session_id": session_id,
+            "user_id": user_id,
+            "role": role,
+            "content": content,
+            "tool_calls": copy.deepcopy(tool_calls or []),
+            "metadata": copy.deepcopy(metadata or {}),
+            "created_at": now,
+        }
+        self.chat_messages.append(record)
+        if session_id in self.chat_sessions:
+            self.chat_sessions[session_id]["updated_at"] = now
+        return copy.deepcopy(record)
+
+    def list_chat_messages(
+        self,
+        user_id: str,
+        session_id: str | None = None,
+        *,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        bounded = max(1, min(int(limit), 200))
+        filtered = [
+            m
+            for m in self.chat_messages
+            if m["user_id"] == user_id and (session_id is None or m["session_id"] == session_id)
+        ]
+        return [copy.deepcopy(m) for m in filtered[-bounded:]]

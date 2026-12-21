@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -10,9 +11,11 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.routing import Route
 
+from backend.agent.genie import LLMCaller, format_chat_history_response, stream_chat_turn
 from backend.auth.security import (
     AuthError,
     create_access_token,
@@ -68,6 +71,33 @@ class ProfileUpdateRequest(BaseModel):
     default_budget: int | None = Field(default=None, ge=0)
 
 
+class ChatStreamRequest(BaseModel):
+    message: str = Field(min_length=1)
+    session_id: str | None = None
+    confirm_action: bool = False
+
+
+class AdvanceOrderRequest(BaseModel):
+    target_status: str | None = None
+
+
+def _extract_bearer_token(authorization: str | None) -> str:
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing Authorization Bearer token.",
+        )
+    parts = authorization.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return authorization.strip()
+
+
+def _format_sse(event: str, payload: dict[str, Any]) -> str:
+    data = json.dumps(payload, ensure_ascii=False, default=str)
+    return f"event: {event}\ndata: {data}\n\n"
+
+
 def _public_user(user: dict[str, Any]) -> dict[str, Any]:
     """Strip sensitive fields before returning a user profile."""
     created_at = user.get("created_at")
@@ -119,7 +149,10 @@ def _require_user(
     return user
 
 
-def create_app(store: Store | None = None) -> FastAPI:
+def create_app(
+    store: Store | None = None,
+    llm_caller: LLMCaller | None = None,
+) -> FastAPI:
     """Create the FastAPI application with an injectable Store and mounted `/mcp`."""
     resolved_store: Store = store if store is not None else PostgresStore()
     mcp_bundle = build_mcp_bundle(resolved_store)
@@ -136,6 +169,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     )
     application.state.store = resolved_store
     application.state.mcp_server = mcp_bundle.server
+    application.state.llm_caller = llm_caller
 
     application.add_middleware(
         CORSMiddleware,
@@ -387,6 +421,106 @@ def create_app(store: Store | None = None) -> FastAPI:
             for o in repo.list_user_orders(user["id"])
         ]
         return {"count": len(orders), "orders": orders}
+
+    @application.post("/api/orders/{order_id}/advance")
+    def advance_order_step(
+        order_id: str,
+        payload: AdvanceOrderRequest | None = None,
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> dict[str, Any]:
+        existing = repo.get_order(order_id)
+        if existing is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Order '{order_id}' not found.",
+            )
+        if existing["user_id"] != user["id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have access to this order.",
+            )
+        target = payload.target_status if payload is not None else None
+        try:
+            updated = commerce.advance_order(repo, order_id, target_status=target)
+        except CommerceError as exc:
+            http_code = (
+                status.HTTP_409_CONFLICT
+                if exc.code == "ORDER_CANCELLED"
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(status_code=http_code, detail=exc.message) from exc
+
+        items = repo.list_order_items(order_id)
+        restaurant = repo.get_restaurant(updated["restaurant_id"])
+        dist_km = None
+        if restaurant is not None:
+            dist_km = commerce.haversine_km(
+                float(restaurant["lat"]),
+                float(restaurant["lng"]),
+                float(updated["delivery_lat"]),
+                float(updated["delivery_lng"]),
+            )
+        return commerce._format_order_response(
+            updated,
+            items,
+            restaurant,
+            distance_km=dist_km,
+        )
+
+    @application.post("/api/chat/stream")
+    async def chat_stream(
+        payload: ChatStreamRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> StreamingResponse:
+        token = _extract_bearer_token(authorization)
+        active_caller = getattr(request.app.state, "llm_caller", None)
+
+        async def event_generator() -> AsyncIterator[str]:
+            try:
+                async for event_name, event_payload in stream_chat_turn(
+                    store=repo,
+                    user=user,
+                    message=payload.message,
+                    bearer_token=token,
+                    session_id=payload.session_id,
+                    confirm_action=payload.confirm_action,
+                    mcp_asgi_app=request.app,
+                    llm_caller=active_caller,
+                ):
+                    yield _format_sse(event_name, event_payload)
+            except Exception as exc:
+                yield _format_sse(
+                    "error",
+                    {"code": type(exc).__name__, "message": str(exc)},
+                )
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @application.get("/api/chat/history")
+    def chat_history(
+        session_id: str | None = None,
+        limit: int = 40,
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> dict[str, Any]:
+        return format_chat_history_response(
+            repo,
+            user["id"],
+            session_id=session_id,
+            limit=limit,
+        )
 
     return application
 
