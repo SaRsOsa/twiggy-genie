@@ -8,6 +8,7 @@ Markdown summary table.
 
 Usage:
     .venv/bin/python -m evals.eval_intents --limit 30
+    .venv/bin/python -m evals.eval_intents --ids 13 --output evals/outputs/eval_fix_13.json
     .venv/bin/python -m evals.eval_intents --limit 40 --input data/twiggy_genie_v1/intents.json
 """
 
@@ -531,6 +532,19 @@ def _create_isolated_eval_user(store: Store, intent: dict[str, Any]) -> tuple[di
     return user, token
 
 
+def _parse_ids_arg(raw: str | None) -> list[int] | None:
+    """Parse a comma- or whitespace-separated list of integer intent IDs."""
+    if not raw or not raw.strip():
+        return None
+    parts = [p.strip() for p in re.split(r"[,\s]+", raw.strip()) if p.strip()]
+    if not parts:
+        return None
+    parsed: list[int] = []
+    for part in parts:
+        parsed.append(int(part))
+    return parsed
+
+
 def _save_incremental(output_path: Path, payload: dict[str, Any]) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(".tmp")
@@ -543,15 +557,22 @@ async def run_evaluations(
     intents_path: Path = DEFAULT_INTENTS_PATH,
     output_path: Path = DEFAULT_OUTPUT_PATH,
     limit: int = 30,
+    ids: list[int] | None = None,
     store: Store | None = None,
     llm_caller: LLMCaller | None = None,
     model: str | None = None,
     max_retries: int = 2,
     delay_seconds: float = 0.0,
 ) -> dict[str, Any]:
-    """Run up to `limit` intents end-to-end and persist results incrementally."""
+    """Run up to `limit` intents (or only `ids` if provided) and persist incrementally."""
     all_intents = json.loads(intents_path.read_text(encoding="utf-8"))
-    selected = all_intents[: max(0, int(limit))]
+    if ids:
+        id_set = {int(i) for i in ids}
+        selected = [it for it in all_intents if int(it["id"]) in id_set]
+        if not selected:
+            raise ValueError(f"No intents found matching ids={sorted(id_set)} in {intents_path}.")
+    else:
+        selected = all_intents[: max(0, int(limit))]
     active_model = model or GEMINI_MODEL
 
     if store is None:
@@ -660,7 +681,8 @@ async def run_evaluations(
             "updated_at": datetime.now(UTC).isoformat(),
             "model": active_model,
             "input_path": str(intents_path),
-            "limit": int(limit),
+            "limit": int(limit) if not ids else len(selected),
+            "ids": [int(i) for i in ids] if ids else None,
             "completed": idx,
             "summary": compute_summary(results),
             "results": results,
@@ -687,7 +709,8 @@ async def run_evaluations(
         "updated_at": datetime.now(UTC).isoformat(),
         "model": active_model,
         "input_path": str(intents_path),
-        "limit": int(limit),
+        "limit": int(limit) if not ids else len(selected),
+        "ids": [int(i) for i in ids] if ids else None,
         "completed": len(results),
         "summary": compute_summary(results),
         "results": results,
@@ -715,6 +738,12 @@ def _parse_args() -> argparse.Namespace:
         help="Number of intents to evaluate (default: 30, max: 40).",
     )
     parser.add_argument(
+        "--ids",
+        type=str,
+        default=None,
+        help="Optional comma-separated intent IDs to evaluate (e.g., --ids 13 or --ids 13,20).",
+    )
+    parser.add_argument(
         "--delay",
         type=float,
         default=0.0,
@@ -725,12 +754,14 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    ids = _parse_ids_arg(args.ids)
     t0 = time.perf_counter()
     payload = asyncio.run(
         run_evaluations(
             intents_path=args.input,
             output_path=args.output,
             limit=args.limit,
+            ids=ids,
             delay_seconds=args.delay,
         )
     )

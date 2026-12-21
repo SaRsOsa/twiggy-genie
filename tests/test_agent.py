@@ -399,6 +399,97 @@ def test_recent_orders_memory_in_system_prompt() -> None:
     assert order["order_id"] in llm.calls[0]["system_instruction"]
 
 
+def test_all_in_budget_rule_prompt_and_intent_13_preview_breakdown() -> None:
+    store = InMemoryStore(
+        restaurants=[
+            {
+                "id": "R031",
+                "name": "Biryani Express 31",
+                "city": "Bengaluru",
+                "cuisine": "Desserts",
+                "description": "Desserts and biryanis.",
+                "lat": 12.9716,
+                "lng": 77.5946,
+                "rating": 4.7,
+                "open_hours": "10:00-23:00",
+                "is_open": True,
+                "price_band": 1,
+            }
+        ],
+        dishes=[
+            {
+                "id": "D0757",
+                "restaurant_id": "R031",
+                "name": "Fruit Custard (Regular)",
+                "veg_type": "veg",
+                "jain_friendly": True,
+                "spice_level": 0,
+                "allergens": ["dairy"],
+                "price": 124,
+                "prep_minutes": 15,
+                "rating": 4.6,
+            }
+        ],
+    )
+    user = store.create_user(
+        {
+            "id": "usr-budget-13",
+            "email": None,
+            "password_hash": None,
+            "name": "Eval User #13",
+            "diet": "veg",
+            "allergens": ["tree_nut"],
+            "city": "Bengaluru",
+            "address": "MG Road, Bengaluru, Karnataka",
+            "lat": 12.9716,
+            "lng": 77.5946,
+            "default_budget": 150,
+            "is_eval": True,
+        }
+    )
+
+    # Verify preview_order returns exact fee/tax breakdown and over_budget_by
+    commerce.add_to_cart(store, user, "D0757", quantity=1)
+    prev = commerce.preview_order(store, user)
+    assert prev["subtotal"] == 124
+    assert prev["delivery_fee"] == 40
+    assert prev["taxes"] == 6
+    assert prev["total"] == 170
+    assert prev["over_budget"] is True
+    assert prev["over_budget_by"] == 20
+    assert "₹124" in prev["budget_warning"]
+    assert "₹40" in prev["budget_warning"]
+    assert "₹6" in prev["budget_warning"]
+    assert "by ₹20" in prev["budget_warning"]
+
+    # Verify system prompt documents all-in total rule and refusal behavior
+    llm = _ScriptedLLM(
+        lambda _i, _c, _s: LLMResponse(
+            parts=[
+                _text_part(
+                    "Sorry, no veg tree-nut-free dessert fits under ₹150 all-in. "
+                    "Lowest possible total is ₹170 (₹124 + ₹40 delivery + ₹6 tax)."
+                )
+            ]
+        )
+    )
+    result = asyncio.run(
+        run_chat_turn(
+            store=store,
+            user=user,
+            message="a dessert under 150",
+            llm_caller=llm,
+        )
+    )
+    sys_prompt = llm.calls[0]["system_instruction"]
+    assert "all-in total" in sys_prompt
+    assert "(budget - 40) / 1.05" in sys_prompt
+    assert "₹40 delivery fee + 5% tax" in sys_prompt
+    assert "DO NOT add or preview an" in sys_prompt
+    assert result.preview is None
+    assert "₹170" in result.reply
+
+
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))

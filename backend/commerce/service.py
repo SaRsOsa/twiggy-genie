@@ -435,6 +435,7 @@ def view_cart(store: Store, user: dict[str, Any]) -> dict[str, Any]:
             "delivery_address": user["address"],
             "default_budget": int(user["default_budget"]),
             "over_budget": False,
+            "over_budget_by": 0,
             "budget_warning": None,
             "requires_high_value_confirm": False,
             "guardrail_warnings": [],
@@ -456,8 +457,11 @@ def view_cart(store: Store, user: dict[str, Any]) -> dict[str, Any]:
 
     budget = int(user["default_budget"])
     over_budget = pricing["total"] > budget if budget > 0 else False
+    over_budget_by = (pricing["total"] - budget) if over_budget else 0
     budget_warning = (
-        f"Cart total ₹{pricing['total']} exceeds your default budget of ₹{budget}."
+        f"Cart total ₹{pricing['total']} exceeds your default budget of ₹{budget} "
+        f"by ₹{over_budget_by} (subtotal ₹{pricing['subtotal']} + "
+        f"₹{pricing['delivery_fee']} delivery + ₹{pricing['taxes']} tax)."
         if over_budget
         else None
     )
@@ -491,6 +495,7 @@ def view_cart(store: Store, user: dict[str, Any]) -> dict[str, Any]:
         "delivery_address": user["address"],
         "default_budget": budget,
         "over_budget": over_budget,
+        "over_budget_by": over_budget_by,
         "budget_warning": budget_warning,
         "requires_high_value_confirm": requires_high_value_confirm(
             pricing["total"], HIGH_VALUE_THRESHOLD
@@ -562,8 +567,11 @@ def preview_order(
     high_value = requires_high_value_confirm(pricing["total"], HIGH_VALUE_THRESHOLD)
     budget = int(user["default_budget"])
     over_budget = pricing["total"] > budget if budget > 0 else False
+    over_budget_by = (pricing["total"] - budget) if over_budget else 0
     budget_warning = (
-        f"Order total ₹{pricing['total']} exceeds your default budget of ₹{budget}."
+        f"Order total ₹{pricing['total']} exceeds your default budget of ₹{budget} "
+        f"by ₹{over_budget_by} (subtotal ₹{pricing['subtotal']} + "
+        f"₹{pricing['delivery_fee']} delivery + ₹{pricing['taxes']} tax)."
         if over_budget
         else None
     )
@@ -601,6 +609,7 @@ def preview_order(
         "delivery_address": user["address"],
         "default_budget": budget,
         "over_budget": over_budget,
+        "over_budget_by": over_budget_by,
         "budget_warning": budget_warning,
         "requires_high_value_confirm": high_value,
         "high_value_threshold": HIGH_VALUE_THRESHOLD,

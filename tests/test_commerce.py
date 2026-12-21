@@ -281,12 +281,15 @@ def test_high_value_order_double_confirm_and_budget_warning() -> None:
     add_to_cart(store, user_a, "D0004")  # ₹2100 > ₹2000 threshold & > ₹500 budget
     cart = view_cart(store, user_a)
     assert cart["over_budget"] is True
+    assert cart["over_budget_by"] == cart["total"] - user_a["default_budget"]
     assert cart["budget_warning"] is not None
     assert cart["requires_high_value_confirm"] is True
 
     prev = preview_order(store, user_a)
     assert prev["requires_high_value_confirm"] is True
     assert prev["over_budget"] is True
+    assert prev["over_budget_by"] == prev["total"] - user_a["default_budget"]
+    assert f"by ₹{prev['over_budget_by']}" in prev["budget_warning"]
 
     # First call without confirm_high_value must fail WITHOUT consuming confirmation_id
     with pytest.raises(GuardrailError) as exc_hv:

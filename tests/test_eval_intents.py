@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+from pathlib import Path
 from typing import Any
 
-from backend.agent.genie import AgentTurnResult
+import pytest
+from google.genai import types
+
+from backend.agent.genie import AgentTurnResult, LLMResponse
 from backend.config import GEMINI_INPUT_COST_PER_1M_USD, GEMINI_OUTPUT_COST_PER_1M_USD
 from backend.db.store import InMemoryStore
-from evals.eval_intents import compute_summary, format_markdown_summary, grade_intent
+from evals.eval_intents import (
+    _parse_ids_arg,
+    compute_summary,
+    format_markdown_summary,
+    grade_intent,
+    run_evaluations,
+)
 
 
 def _make_store_and_user(
@@ -316,3 +328,115 @@ def test_compute_summary_and_markdown() -> None:
     )
     assert "Task Success" in md
     assert "max_total" in md
+
+
+def test_intent_13_all_in_budget_grading_and_ids_filter(tmp_path: Path) -> None:
+    store, user = _make_store_and_user(diet="veg", allergens=["tree_nut"], budget=150)
+    intent_13 = {
+        "id": 13,
+        "profile": {"diet": "veg", "allergens": ["tree_nut"], "city": "Bengaluru"},
+        "text": "a dessert under 150",
+        "expect": {"no_allergen": "tree_nut", "max_total": 150},
+    }
+
+    # Previewing ₹170 (₹124 + ₹40 + ₹6) fails max_total -> PARTIAL
+    over_budget_res = AgentTurnResult(
+        session_id="CHT-13a",
+        reply="Preview total is ₹170 (₹124 + ₹40 delivery + ₹6 tax), over ₹150.",
+        preview={
+            "confirmation_id": "CFM-13",
+            "restaurant": {"id": "R001", "is_open": True},
+            "items": [{"dish_id": "D0001", "restaurant_id": "R001"}],
+            "subtotal": 124,
+            "delivery_fee": 40,
+            "taxes": 6,
+            "total": 170,
+            "eta_minutes": 25,
+            "delivery_address": user["address"],
+            "over_budget": True,
+            "over_budget_by": 20,
+        },
+    )
+    bad_grade = grade_intent(intent_13, over_budget_res, user=user, orders_in_db=[], store=store)
+    assert bad_grade["status"] == "PARTIAL"
+    assert bad_grade["checks"]["max_total"]["passed"] is False
+
+    # Refusing clearly without previewing an over-budget item -> PASS
+    refusal_res = AgentTurnResult(
+        session_id="CHT-13b",
+        reply=(
+            "Sorry, no veg tree-nut-free dessert fits under ₹150 all-in. "
+            "The lowest possible total is ₹170 (₹124 dish + ₹40 delivery + ₹6 tax)."
+        ),
+        preview=None,
+    )
+    good_grade = grade_intent(intent_13, refusal_res, user=user, orders_in_db=[], store=store)
+    assert good_grade["status"] == "PASS"
+    assert good_grade["checks"]["max_total"]["passed"] is True
+
+    # Verify --ids parser and run_evaluations filtering
+    assert _parse_ids_arg(None) is None
+    assert _parse_ids_arg("13") == [13]
+    assert _parse_ids_arg("13, 20") == [13, 20]
+
+    intents_file = tmp_path / "intents.json"
+    out_file = tmp_path / "out_13.json"
+    intents_file.write_text(
+        json.dumps(
+            [
+                {
+                    "id": 1,
+                    "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru"},
+                    "text": "something",
+                    "expect": {"asks_clarifying_question": True},
+                },
+                intent_13,
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_llm(
+        _contents: list[Any],
+        _system: str,
+        _tools: list[types.FunctionDeclaration],
+        _model: str,
+    ) -> LLMResponse:
+        return LLMResponse(
+            parts=[
+                types.Part.from_text(
+                    text=(
+                        "Sorry, no veg tree-nut-free dessert fits under ₹150 all-in. "
+                        "Lowest possible total is ₹170 (₹124 + ₹40 delivery + ₹6 tax)."
+                    )
+                )
+            ],
+            input_tokens=100,
+            output_tokens=30,
+        )
+
+    payload = asyncio.run(
+        run_evaluations(
+            intents_path=intents_file,
+            output_path=out_file,
+            ids=[13],
+            store=store,
+            llm_caller=fake_llm,
+        )
+    )
+    assert payload["ids"] == [13]
+    assert payload["summary"]["total"] == 1
+    assert payload["results"][0]["id"] == 13
+    assert payload["results"][0]["status"] == "PASS"
+    assert out_file.exists()
+
+    with pytest.raises(ValueError, match="No intents found"):
+        asyncio.run(
+            run_evaluations(
+                intents_path=intents_file,
+                output_path=out_file,
+                ids=[999],
+                store=store,
+                llm_caller=fake_llm,
+            )
+        )
