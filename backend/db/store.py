@@ -64,6 +64,7 @@ class Store(Protocol):
         *,
         add_to_existing: bool = True,
     ) -> dict[str, Any]: ...
+    def remove_cart_item(self, user_id: str, dish_id: str) -> bool: ...
     def clear_cart(self, user_id: str) -> None: ...
 
     # Confirmations & orders
@@ -326,6 +327,17 @@ class PostgresStore:
                 row = cur.fetchone()
             conn.commit()
             return dict(row)
+
+    def remove_cart_item(self, user_id: str, dish_id: str) -> bool:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM cart_items WHERE user_id = %s AND dish_id = %s",
+                    (user_id, dish_id),
+                )
+                deleted = cur.rowcount > 0
+            conn.commit()
+            return deleted
 
     def clear_cart(self, user_id: str) -> None:
         with connection_ctx(self._dsn) as conn:
@@ -993,6 +1005,15 @@ class InMemoryStore:
         }
         user_cart[dish_id] = record
         return copy.deepcopy(record)
+
+    def remove_cart_item(self, user_id: str, dish_id: str) -> bool:
+        user_cart = self.carts.get(user_id)
+        if not user_cart or dish_id not in user_cart:
+            return False
+        user_cart.pop(dish_id, None)
+        if not user_cart:
+            self.carts.pop(user_id, None)
+        return True
 
     def clear_cart(self, user_id: str) -> None:
         self.carts.pop(user_id, None)

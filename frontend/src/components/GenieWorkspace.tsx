@@ -17,12 +17,14 @@ import {
 import {
   ApiError,
   advanceOrderStatus,
+  clearCart,
   fetchCart,
   fetchChatHistory,
   fetchOrders,
   fetchProfile,
   getStoredSessionId,
   getStoredToken,
+  removeCartItem,
   setStoredSessionId,
   setStoredToken,
   streamChatTurn,
@@ -85,6 +87,8 @@ export function GenieWorkspace() {
   const [cart, setCart] = useState<CartState | null>(null);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [cartLoading, setCartLoading] = useState(false);
+  const [removingDishId, setRemovingDishId] = useState<string | null>(null);
+  const [clearingCart, setClearingCart] = useState(false);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [advancingOrderId, setAdvancingOrderId] = useState<string | null>(null);
 
@@ -214,6 +218,55 @@ export function GenieWorkspace() {
       setCartLoading(false);
     }
   }, [token]);
+
+  const handleRemoveCartItem = async (dishId: string) => {
+    if (!token || removingDishId || clearingCart || isStreaming) return;
+    setRemovingDishId(dishId);
+    setChatError(null);
+    try {
+      const updatedCart = await removeCartItem(dishId, token);
+      setCart(updatedCart);
+      // Any cart mutation invalidates existing confirmation_id via cart_hash.
+      setPendingConfirmation(null);
+      setLatestPreview(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setChatError(
+        err instanceof ApiError
+          ? err.message
+          : "Could not remove item from cart.",
+      );
+      void refreshCart();
+    } finally {
+      setRemovingDishId(null);
+    }
+  };
+
+  const handleClearCart = async () => {
+    if (!token || removingDishId || clearingCart || isStreaming) return;
+    setClearingCart(true);
+    setChatError(null);
+    try {
+      const updatedCart = await clearCart(token);
+      setCart(updatedCart);
+      setPendingConfirmation(null);
+      setLatestPreview(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setChatError(
+        err instanceof ApiError ? err.message : "Could not clear cart.",
+      );
+      void refreshCart();
+    } finally {
+      setClearingCart(false);
+    }
+  };
 
   const refreshOrders = useCallback(async () => {
     if (!token) return;
@@ -647,7 +700,12 @@ export function GenieWorkspace() {
               <CartPanel
                 cart={cart}
                 loading={cartLoading}
+                disabled={isStreaming}
+                mutatingDishId={removingDishId}
+                clearing={clearingCart}
                 onRefresh={() => void refreshCart()}
+                onRemoveItem={(dishId) => void handleRemoveCartItem(dishId)}
+                onClearCart={() => void handleClearCart()}
               />
             ) : (
               <OrdersPanel

@@ -5,18 +5,22 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from fastapi.testclient import TestClient
 
-from backend.auth.security import get_city_center
+from backend.api.main import create_app
+from backend.auth.security import create_access_token, get_city_center
 from backend.commerce.service import (
     CommerceError,
     add_to_cart,
     advance_order,
     cancel_order,
+    clear_cart,
     estimate_eta_minutes,
     get_menu,
     haversine_km,
     place_order,
     preview_order,
+    remove_from_cart,
     search_restaurants,
     track_order,
     view_cart,
@@ -341,3 +345,104 @@ def test_order_lifecycle_and_cancellation_rules() -> None:
     tracked = track_order(store, user_a, order2["order_id"], now=t0)
     assert tracked["status"] == "DELIVERED"
     assert tracked["can_cancel"] is False
+
+
+def test_remove_from_cart_clear_cart_isolation_and_invalidation() -> None:
+    store, user_a, user_b = _seed_store()
+    t0 = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
+
+    # Seed both users with items; user_b only has D0001 (Jain safe)
+    add_to_cart(store, user_a, "D0001", quantity=1)
+    add_to_cart(store, user_a, "D0002", quantity=2)
+    add_to_cart(store, user_b, "D0001", quantity=1)
+
+    # Snapshot confirmation for user_a before removing D0002
+    prev_a = preview_order(store, user_a, now=t0)
+    assert prev_a["subtotal"] == 800
+
+    # User B cannot remove user A's dish (D0002)
+    with pytest.raises(CommerceError) as exc_iso:
+        remove_from_cart(store, user_b, "D0002")
+    assert exc_iso.value.code == "CART_ITEM_NOT_FOUND"
+    assert len(view_cart(store, user_a)["items"]) == 2
+
+    # Removing D0002 from user A updates totals and leaves D0001 intact
+    updated_a = remove_from_cart(store, user_a, "D0002")
+    assert updated_a["empty"] is False
+    assert [i["dish_id"] for i in updated_a["items"]] == ["D0001"]
+    assert updated_a["subtotal"] == 200
+    assert updated_a["total"] == 200 + updated_a["delivery_fee"] + updated_a["taxes"]
+
+    # Previous confirmation_id for user A is now stale (cart_hash mismatch)
+    with pytest.raises(CommerceError) as exc_stale:
+        place_order(store, user_a, prev_a["confirmation_id"], now=t0 + timedelta(seconds=10))
+    assert exc_stale.value.code == "CART_CHANGED"
+
+    # Removing a dish no longer in user A's cart raises CART_ITEM_NOT_FOUND
+    with pytest.raises(CommerceError) as exc_missing:
+        remove_from_cart(store, user_a, "D0002")
+    assert exc_missing.value.code == "CART_ITEM_NOT_FOUND"
+
+    # Clearing user A's cart returns empty cart without touching user B's cart
+    prev_a2 = preview_order(store, user_a, now=t0)
+    cleared_a = clear_cart(store, user_a)
+    assert cleared_a["empty"] is True
+    assert cleared_a["items"] == []
+    assert cleared_a["total"] == 0
+    assert [i["dish_id"] for i in view_cart(store, user_b)["items"]] == ["D0001"]
+
+    with pytest.raises(CommerceError) as exc_empty:
+        place_order(store, user_a, prev_a2["confirmation_id"], now=t0 + timedelta(seconds=10))
+    assert exc_empty.value.code == "CART_CHANGED"
+
+
+def test_rest_cart_delete_endpoints_auth_isolation_and_invalidation() -> None:
+    store, user_a, user_b = _seed_store()
+    app = create_app(store=store)
+    token_a = create_access_token(user_a["id"])
+    token_b = create_access_token(user_b["id"])
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+    headers_b = {"Authorization": f"Bearer {token_b}"}
+
+    add_to_cart(store, user_a, "D0001", quantity=1)
+    add_to_cart(store, user_a, "D0002", quantity=1)
+    add_to_cart(store, user_b, "D0001", quantity=1)
+    prev_a = preview_order(store, user_a)
+
+    with TestClient(app) as client:
+        # Unauthenticated requests rejected
+        assert client.delete("/api/cart/items/D0001").status_code == 401
+        assert client.delete("/api/cart").status_code == 401
+
+        # User B cannot delete D0002 (only in user A's cart)
+        resp_iso = client.delete("/api/cart/items/D0002", headers=headers_b)
+        assert resp_iso.status_code == 404
+        assert len(client.get("/api/cart", headers=headers_a).json()["items"]) == 2
+
+        # User A removes D0002 via REST -> updated serialized cart returned
+        resp_rm = client.delete("/api/cart/items/D0002", headers=headers_a)
+        assert resp_rm.status_code == 200
+        body = resp_rm.json()
+        assert body["empty"] is False
+        assert [i["dish_id"] for i in body["items"]] == ["D0001"]
+        assert body["subtotal"] == 200
+
+        # Stale confirmation_id rejected after REST removal
+        with pytest.raises(CommerceError) as exc_stale:
+            place_order(store, user_a, prev_a["confirmation_id"])
+        assert exc_stale.value.code == "CART_CHANGED"
+
+        # User B clearing cart leaves user A's cart intact
+        resp_clear_b = client.delete("/api/cart", headers=headers_b)
+        assert resp_clear_b.status_code == 200
+        assert resp_clear_b.json()["empty"] is True
+        cart_a_items = client.get("/api/cart", headers=headers_a).json()["items"]
+        assert [i["dish_id"] for i in cart_a_items] == ["D0001"]
+
+        # User A clears cart -> empty serialized cart returned
+        resp_clear_a = client.delete("/api/cart", headers=headers_a)
+        assert resp_clear_a.status_code == 200
+        cleared = resp_clear_a.json()
+        assert cleared["empty"] is True
+        assert cleared["items"] == []
+        assert cleared["total"] == 0

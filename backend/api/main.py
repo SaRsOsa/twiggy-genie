@@ -586,6 +586,29 @@ def create_app(
     ) -> dict[str, Any]:
         return commerce.view_cart(repo, user)
 
+    @application.delete("/api/cart/items/{dish_id}")
+    def remove_cart_item_endpoint(
+        dish_id: str,
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> dict[str, Any]:
+        try:
+            return commerce.remove_from_cart(repo, user, dish_id)
+        except CommerceError as exc:
+            http_code = (
+                status.HTTP_404_NOT_FOUND
+                if exc.code == "CART_ITEM_NOT_FOUND"
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(status_code=http_code, detail=exc.message) from exc
+
+    @application.delete("/api/cart")
+    def clear_cart_endpoint(
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> dict[str, Any]:
+        return commerce.clear_cart(repo, user)
+
     @application.get("/api/orders")
     def list_orders_read(
         user: dict[str, Any] = Depends(_require_user),

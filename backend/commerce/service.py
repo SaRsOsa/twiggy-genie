@@ -418,6 +418,33 @@ def add_to_cart(
     return view_cart(store, user)
 
 
+def remove_from_cart(
+    store: Store,
+    user: dict[str, Any],
+    dish_id: str,
+) -> dict[str, Any]:
+    """Remove a dish from the authenticated user's cart and return the updated cart."""
+    cleaned_dish_id = (dish_id or "").strip()
+    if not cleaned_dish_id:
+        raise CommerceError("INVALID_DISH_ID", "dish_id is required.")
+    removed = store.remove_cart_item(user["id"], cleaned_dish_id)
+    if not removed:
+        raise CommerceError(
+            "CART_ITEM_NOT_FOUND",
+            f"Dish '{cleaned_dish_id}' is not in your cart.",
+        )
+    return view_cart(store, user)
+
+
+def clear_cart(
+    store: Store,
+    user: dict[str, Any],
+) -> dict[str, Any]:
+    """Clear all items from the authenticated user's cart and return the empty cart."""
+    store.clear_cart(user["id"])
+    return view_cart(store, user)
+
+
 def view_cart(store: Store, user: dict[str, Any]) -> dict[str, Any]:
     """Return the user's cart, pricing, ETA, budget warning, and live guardrail warnings."""
     cart_rows = store.get_cart_items(user["id"])

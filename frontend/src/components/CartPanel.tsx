@@ -3,11 +3,13 @@
 import {
   AlertTriangle,
   Clock,
+  Loader2,
   MapPin,
   RefreshCw,
   ShieldAlert,
   ShoppingBag,
   Star,
+  Trash2,
 } from "lucide-react";
 import { formatAllergenLabel, formatInr } from "@/lib/format";
 import type { CartState } from "@/lib/types";
@@ -15,10 +17,25 @@ import type { CartState } from "@/lib/types";
 interface CartPanelProps {
   cart: CartState | null;
   loading: boolean;
+  disabled?: boolean;
+  mutatingDishId?: string | null;
+  clearing?: boolean;
   onRefresh: () => void;
+  onRemoveItem: (dishId: string) => void;
+  onClearCart: () => void;
 }
 
-export function CartPanel({ cart, loading, onRefresh }: CartPanelProps) {
+export function CartPanel({
+  cart,
+  loading,
+  disabled = false,
+  mutatingDishId = null,
+  clearing = false,
+  onRefresh,
+  onRemoveItem,
+  onClearCart,
+}: CartPanelProps) {
+  const busy = disabled || loading || clearing || Boolean(mutatingDishId);
   if (!cart || cart.empty) {
     return (
       <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--color-border-subtle)] bg-white px-6 py-14 text-center">
@@ -143,19 +160,34 @@ export function CartPanel({ cart, loading, onRefresh }: CartPanelProps) {
 
       {/* Items List */}
       <div className="rounded-2xl border border-[var(--color-border-subtle)] bg-white p-4">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex items-center justify-between gap-2">
           <h4 className="text-xs font-bold tracking-wide text-stone-500 uppercase">
             Items ({cart.items.reduce((sum, i) => sum + i.quantity, 0)})
           </h4>
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading}
-            className="inline-flex items-center gap-1 text-[11px] font-semibold text-stone-500 transition hover:text-orange-600"
-          >
-            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClearCart}
+              disabled={busy}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-rose-600 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {clearing ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Trash2 className="h-3 w-3" />
+              )}
+              Clear cart
+            </button>
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={busy}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-stone-500 transition hover:text-orange-600 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+              Refresh
+            </button>
+          </div>
         </div>
 
         <ul className="divide-y divide-[var(--color-border-subtle)]">
@@ -203,9 +235,26 @@ export function CartPanel({ cart, loading, onRefresh }: CartPanelProps) {
                     </p>
                   )}
                 </div>
-                <span className="shrink-0 font-mono text-sm font-bold text-stone-900">
-                  {formatInr(item.line_total)}
-                </span>
+                <div className="flex shrink-0 flex-col items-end gap-1.5">
+                  <span className="font-mono text-sm font-bold text-stone-900">
+                    {formatInr(item.line_total)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveItem(item.dish_id)}
+                    disabled={busy}
+                    title={`Remove ${item.dish_name}`}
+                    aria-label={`Remove ${item.dish_name}`}
+                    className="inline-flex items-center gap-1 rounded-lg border border-transparent px-1.5 py-0.5 text-[10px] font-semibold text-stone-400 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {mutatingDishId === item.dish_id ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3 w-3" />
+                    )}
+                    Remove
+                  </button>
+                </div>
               </div>
             </li>
           ))}

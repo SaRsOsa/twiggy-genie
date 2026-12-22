@@ -162,6 +162,21 @@ export function fetchCart(token?: string | null): Promise<CartState> {
   return apiFetch<CartState>("/api/cart", { method: "GET" }, token);
 }
 
+export function removeCartItem(
+  dishId: string,
+  token?: string | null,
+): Promise<CartState> {
+  return apiFetch<CartState>(
+    `/api/cart/items/${encodeURIComponent(dishId)}`,
+    { method: "DELETE" },
+    token,
+  );
+}
+
+export function clearCart(token?: string | null): Promise<CartState> {
+  return apiFetch<CartState>("/api/cart", { method: "DELETE" }, token);
+}
+
 export function fetchOrders(token?: string | null): Promise<OrdersResponse> {
   return apiFetch<OrdersResponse>("/api/orders", { method: "GET" }, token);
 }
