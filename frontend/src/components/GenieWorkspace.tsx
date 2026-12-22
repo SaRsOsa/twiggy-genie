@@ -45,6 +45,26 @@ import { GroupOrderModal } from "./GroupOrderModal";
 import { OrdersPanel } from "./OrdersPanel";
 import { ProfileModal } from "./ProfileModal";
 
+function failPendingToolCalls(
+  toolCalls: ToolTraceEntry[],
+  code: string,
+  message: string,
+): ToolTraceEntry[] {
+  return toolCalls.map((tc) =>
+    tc.status === "pending"
+      ? {
+          ...tc,
+          status: "error",
+          is_error: true,
+          result: tc.result ?? {
+            ok: false,
+            error: { code, message },
+          },
+        }
+      : tc,
+  );
+}
+
 export function GenieWorkspace() {
   const [booting, setBooting] = useState(true);
   const [token, setToken] = useState<string | null>(null);
@@ -261,6 +281,9 @@ export function GenieWorkspace() {
 
     let callCounter = 0;
     let placedOrderOccurred = false;
+    let sawAssistantMessage = false;
+    let sawDone = false;
+    let sawError = false;
 
     const patchAssistant = (
       updater: (msg: ChatMessageItem) => ChatMessageItem,
@@ -333,6 +356,7 @@ export function GenieWorkspace() {
             }
           },
           onAssistantMessage: (evt) => {
+            sawAssistantMessage = true;
             setSessionId(evt.session_id);
             setStoredSessionId(evt.session_id);
             setPendingConfirmation(evt.pending_confirmation);
@@ -354,6 +378,7 @@ export function GenieWorkspace() {
             setLastReplyKey(`${assistantMsgId}-${Date.now()}`);
           },
           onDone: (evt) => {
+            sawDone = true;
             setSessionId(evt.session_id);
             setStoredSessionId(evt.session_id);
             setCart(evt.cart);
@@ -378,10 +403,16 @@ export function GenieWorkspace() {
             }));
           },
           onError: (evt) => {
+            sawError = true;
             setChatError(`${evt.code}: ${evt.message}`);
             patchAssistant((m) => ({
               ...m,
               streaming: false,
+              tool_calls: failPendingToolCalls(
+                m.tool_calls,
+                evt.code,
+                evt.message,
+              ),
               content:
                 m.content ||
                 `Sorry, something went wrong (${evt.code}). Please try again.`,
@@ -389,6 +420,24 @@ export function GenieWorkspace() {
           },
         },
       );
+
+      if (!sawDone && !sawError) {
+        const msg =
+          "Connection closed unexpectedly before Genie finished responding.";
+        if (!sawAssistantMessage) {
+          setChatError(msg);
+        }
+        patchAssistant((m) => ({
+          ...m,
+          streaming: false,
+          tool_calls: failPendingToolCalls(
+            m.tool_calls,
+            "STREAM_INTERRUPTED",
+            msg,
+          ),
+          content: m.content || `Error: ${msg}`,
+        }));
+      }
 
       if (placedOrderOccurred) {
         await refreshOrders();
@@ -399,6 +448,11 @@ export function GenieWorkspace() {
         patchAssistant((m) => ({
           ...m,
           streaming: false,
+          tool_calls: failPendingToolCalls(
+            m.tool_calls,
+            "ABORTED",
+            "Request was cancelled before the tool call completed.",
+          ),
           content: m.content || "Stopped streaming.",
         }));
       } else {
@@ -406,10 +460,13 @@ export function GenieWorkspace() {
           err instanceof ApiError
             ? err.message
             : "Connection lost while streaming from Genie.";
+        const code =
+          err instanceof ApiError ? `HTTP_${err.status}` : "STREAM_ERROR";
         setChatError(msg);
         patchAssistant((m) => ({
           ...m,
           streaming: false,
+          tool_calls: failPendingToolCalls(m.tool_calls, code, msg),
           content: m.content || `Error: ${msg}`,
         }));
         if (err instanceof ApiError && err.status === 401) {

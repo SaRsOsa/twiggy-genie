@@ -17,7 +17,9 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.datastructures import MutableHeaders
 from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.agent.genie import LLMCaller, format_chat_history_response, stream_chat_turn
 from backend.auth.security import (
@@ -211,6 +213,86 @@ def _get_cors_origins() -> list[str]:
     return origins
 
 
+class StructuredLoggingMiddleware:
+    """Pure ASGI middleware for X-Request-ID propagation and JSON request logs.
+
+    Avoids Starlette's BaseHTTPMiddleware task group / memory stream wrapper so
+    streaming SSE and Streamable HTTP `/mcp` disconnects or graceful shutdowns
+    never raise `anyio.EndOfStream` or `RuntimeError: No response returned.`.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        incoming_id = ""
+        for key, value in scope.get("headers") or ():
+            if key.lower() == b"x-request-id":
+                incoming_id = value.decode("latin-1").strip()
+                break
+        req_id = incoming_id if _REQUEST_ID_RE.match(incoming_id) else uuid.uuid4().hex[:12]
+
+        method = str(scope.get("method", ""))
+        path = str(scope.get("path", ""))
+        token_ctx = request_id_var.set(req_id)
+        started = time.perf_counter()
+        response_started = False
+        status_code: int | None = None
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal response_started, status_code
+            if message["type"] == "http.response.start":
+                response_started = True
+                status_code = int(message["status"])
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = req_id
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception as exc:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            logger.exception(
+                "Unhandled exception during request",
+                extra={
+                    "event": "http.exception",
+                    "fields": {
+                        "method": method,
+                        "path": path,
+                        "duration_ms": duration_ms,
+                        "error_type": type(exc).__name__,
+                    },
+                },
+            )
+            if response_started:
+                raise
+            response = JSONResponse(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content={"detail": "Internal server error.", "request_id": req_id},
+                headers={"X-Request-ID": req_id},
+            )
+            await response(scope, receive, send)
+            return
+        else:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            log_event(
+                logger,
+                logging.INFO,
+                "http.request",
+                f"{method} {path} {status_code if status_code is not None else 0}",
+                method=method,
+                path=path,
+                status_code=status_code,
+                duration_ms=duration_ms,
+            )
+        finally:
+            request_id_var.reset(token_ctx)
+
+
 def create_app(
     store: Store | None = None,
     llm_caller: LLMCaller | None = None,
@@ -261,49 +343,7 @@ def create_app(
     application.state.mcp_server = mcp_bundle.server
     application.state.llm_caller = llm_caller
 
-    @application.middleware("http")
-    async def structured_logging_middleware(request: Request, call_next: Any) -> Any:
-        incoming_id = (request.headers.get("x-request-id") or "").strip()
-        req_id = incoming_id if _REQUEST_ID_RE.match(incoming_id) else uuid.uuid4().hex[:12]
-        token_ctx = request_id_var.set(req_id)
-        started = time.perf_counter()
-        try:
-            response = await call_next(request)
-        except Exception as exc:
-            duration_ms = round((time.perf_counter() - started) * 1000, 2)
-            logger.exception(
-                "Unhandled exception during request",
-                extra={
-                    "event": "http.exception",
-                    "fields": {
-                        "method": request.method,
-                        "path": request.url.path,
-                        "duration_ms": duration_ms,
-                        "error_type": type(exc).__name__,
-                    },
-                },
-            )
-            request_id_var.reset(token_ctx)
-            return JSONResponse(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                content={"detail": "Internal server error.", "request_id": req_id},
-                headers={"X-Request-ID": req_id},
-            )
-
-        duration_ms = round((time.perf_counter() - started) * 1000, 2)
-        response.headers["X-Request-ID"] = req_id
-        log_event(
-            logger,
-            logging.INFO,
-            "http.request",
-            f"{request.method} {request.url.path} {response.status_code}",
-            method=request.method,
-            path=request.url.path,
-            status_code=response.status_code,
-            duration_ms=duration_ms,
-        )
-        request_id_var.reset(token_ctx)
-        return response
+    application.add_middleware(StructuredLoggingMiddleware)
 
     application.add_middleware(
         CORSMiddleware,

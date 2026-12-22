@@ -16,6 +16,7 @@ Security & safety model:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -390,6 +391,37 @@ def _parse_mcp_result(result: Any) -> tuple[dict[str, Any], bool]:
     return {}, is_error
 
 
+def _iter_exception_leaves(exc: BaseException) -> list[BaseException]:
+    leaves: list[BaseException] = []
+
+    def _collect(err: BaseException) -> None:
+        if isinstance(err, BaseExceptionGroup):
+            for sub in err.exceptions:
+                _collect(sub)
+        else:
+            leaves.append(err)
+
+    _collect(exc)
+    return leaves
+
+
+def unwrap_exception_group(exc: BaseException) -> BaseException:
+    """Recursively unwrap BaseExceptionGroup/ExceptionGroup to its root cause.
+
+    Prefers the first non-CancelledError leaf exception so callers and logs
+    surface the actionable failure instead of TaskGroup wrapper noise.
+    """
+    if not isinstance(exc, BaseExceptionGroup):
+        return exc
+    leaves = _iter_exception_leaves(exc)
+    if not leaves:
+        return exc
+    for leaf in leaves:
+        if not isinstance(leaf, asyncio.CancelledError):
+            return leaf
+    return leaves[0]
+
+
 def _gate_error(code: str, message: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "ok": False,
@@ -546,251 +578,300 @@ async def stream_chat_turn(
     latest_cart: dict[str, Any] | None = None
     final_reply = ""
 
-    async with _open_mcp_session(
-        store=store,
-        bearer_token=token,
-        mcp_asgi_app=mcp_asgi_app,
-        mcp_url=mcp_url,
-    ) as mcp_session:
-        listed = await mcp_session.list_tools()
-        tool_declarations = [
-            types.FunctionDeclaration(
-                name=t.name,
-                description=t.description or t.name,
-                parameters_json_schema=t.input_schema,
-            )
-            for t in listed.tools
-        ]
+    in_flight_tool: dict[str, Any] | None = None
 
-        for _step in range(MAX_AGENT_STEPS):
-            llm_resp = caller(contents, system_instruction, tool_declarations, active_model)
-            total_input_tokens += int(llm_resp.input_tokens or 0)
-            total_output_tokens += int(llm_resp.output_tokens or 0)
+    try:
+        async with _open_mcp_session(
+            store=store,
+            bearer_token=token,
+            mcp_asgi_app=mcp_asgi_app,
+            mcp_url=mcp_url,
+        ) as mcp_session:
+            listed = await mcp_session.list_tools()
+            tool_declarations = [
+                types.FunctionDeclaration(
+                    name=t.name,
+                    description=t.description or t.name,
+                    parameters_json_schema=t.input_schema,
+                )
+                for t in listed.tools
+            ]
 
-            step_text, function_calls = _extract_text_and_calls(llm_resp.parts)
-            if not function_calls:
-                final_reply = step_text
-                break
+            for _step in range(MAX_AGENT_STEPS):
+                llm_resp = caller(contents, system_instruction, tool_declarations, active_model)
+                total_input_tokens += int(llm_resp.input_tokens or 0)
+                total_output_tokens += int(llm_resp.output_tokens or 0)
 
-            # Preserve exact model Content (including any thought_signature parts)
-            if llm_resp.raw_content is not None:
-                contents.append(llm_resp.raw_content)
-            else:
-                contents.append(types.Content(role="model", parts=llm_resp.parts))
+                step_text, function_calls = _extract_text_and_calls(llm_resp.parts)
+                if not function_calls:
+                    final_reply = step_text
+                    break
 
-            fn_response_parts: list[types.Part] = []
+                # Preserve exact model Content (including any thought_signature parts)
+                if llm_resp.raw_content is not None:
+                    contents.append(llm_resp.raw_content)
+                else:
+                    contents.append(types.Content(role="model", parts=llm_resp.parts))
 
-            for tool_name, tool_args in function_calls:
-                yield ("tool_call", {"name": tool_name, "args": tool_args})
-                call_started = time.perf_counter()
-                blocked_by_gate = False
-                parsed_result: dict[str, Any]
-                is_error = False
+                fn_response_parts: list[types.Part] = []
 
-                if tool_name == "place_order":
-                    place_order_attempted_this_turn = True
-                    gate_block: dict[str, Any] | None = None
-                    req_conf_id = str(tool_args.get("confirmation_id") or "").strip()
-                    pending_conf_id = session.get("pending_confirmation_id")
+                for tool_name, tool_args in function_calls:
+                    call_started = time.perf_counter()
+                    in_flight_tool = {
+                        "name": tool_name,
+                        "args": tool_args,
+                        "started": call_started,
+                    }
+                    yield ("tool_call", {"name": tool_name, "args": tool_args})
+                    blocked_by_gate = False
+                    parsed_result: dict[str, Any]
+                    is_error = False
 
-                    if preview_called_this_turn:
-                        gate_block = _gate_error(
-                            "CONFIRMATION_TURN_REQUIRED",
-                            "Blocked by confirmation gate: place_order cannot be called "
-                            "in the same turn as preview_order. Stop and ask the user for "
-                            "explicit confirmation in the next turn.",
-                        )
-                    elif not user_has_confirm_intent:
-                        gate_block = _gate_error(
-                            "CONFIRMATION_INTENT_REQUIRED",
-                            "Blocked by confirmation gate: explicit confirmation intent "
-                            "from the user (e.g., 'yes', 'confirm', 'haan order kar do') "
-                            "is required before placing an order.",
-                        )
-                    elif not pending_conf_id or not _is_confirmation_active(
-                        store, user["id"], pending_conf_id
-                    ):
-                        gate_block = _gate_error(
-                            "NO_PENDING_PREVIEW",
-                            "Blocked by confirmation gate: no active preview_order "
-                            "confirmation exists from a prior turn. Call preview_order first.",
-                        )
-                    elif not req_conf_id or req_conf_id != pending_conf_id:
-                        gate_block = _gate_error(
-                            "CONFIRMATION_MISMATCH",
-                            "Blocked by confirmation gate: confirmation_id does not match "
-                            "the active pending preview.",
-                            {"expected_confirmation_id": pending_conf_id},
-                        )
-                    else:
-                        conf_record = store.get_confirmation(pending_conf_id)
-                        total_inr = int(
-                            conf_record["total"]
-                            if conf_record is not None
-                            else (session.get("pending_total") or 0)
-                        )
-                        requires_hv = (
-                            bool(session.get("pending_requires_high_value", False))
-                            or (
-                                conf_record is not None
-                                and bool(conf_record.get("requires_high_value_confirm", False))
-                            )
-                            or total_inr > HIGH_VALUE_THRESHOLD
-                        )
-                        if requires_hv and (
-                            session.get("high_value_ack_confirmation_id") != pending_conf_id
-                            or hv_ack_set_this_turn
-                        ):
-                            hv_ack_set_this_turn = True
-                            session = store.update_chat_session(
-                                sid,
-                                {
-                                    "pending_requires_high_value": True,
-                                    "high_value_ack_confirmation_id": pending_conf_id,
-                                },
-                            ) or session
+                    if tool_name == "place_order":
+                        place_order_attempted_this_turn = True
+                        gate_block: dict[str, Any] | None = None
+                        req_conf_id = str(tool_args.get("confirmation_id") or "").strip()
+                        pending_conf_id = session.get("pending_confirmation_id")
+
+                        if preview_called_this_turn:
                             gate_block = _gate_error(
-                                "HIGH_VALUE_SECOND_CONFIRM_REQUIRED",
-                                f"Order total ₹{total_inr} exceeds ₹{HIGH_VALUE_THRESHOLD}. "
-                                "First confirmation recorded. Ask the user for ONE more "
-                                f"explicit confirmation mentioning ₹{total_inr} before "
-                                "calling place_order(confirm_high_value=True).",
-                                {
-                                    "confirmation_id": pending_conf_id,
-                                    "total": total_inr,
-                                    "threshold": HIGH_VALUE_THRESHOLD,
-                                },
+                                "CONFIRMATION_TURN_REQUIRED",
+                                "Blocked by confirmation gate: place_order cannot be called "
+                                "in the same turn as preview_order. Stop and ask the user for "
+                                "explicit confirmation in the next turn.",
                             )
+                        elif not user_has_confirm_intent:
+                            gate_block = _gate_error(
+                                "CONFIRMATION_INTENT_REQUIRED",
+                                "Blocked by confirmation gate: explicit confirmation intent "
+                                "from the user (e.g., 'yes', 'confirm', 'haan order kar do') "
+                                "is required before placing an order.",
+                            )
+                        elif not pending_conf_id or not _is_confirmation_active(
+                            store, user["id"], pending_conf_id
+                        ):
+                            gate_block = _gate_error(
+                                "NO_PENDING_PREVIEW",
+                                "Blocked by confirmation gate: no active preview_order "
+                                "confirmation exists from a prior turn. Call preview_order first.",
+                            )
+                        elif not req_conf_id or req_conf_id != pending_conf_id:
+                            gate_block = _gate_error(
+                                "CONFIRMATION_MISMATCH",
+                                "Blocked by confirmation gate: confirmation_id does not match "
+                                "the active pending preview.",
+                                {"expected_confirmation_id": pending_conf_id},
+                            )
+                        else:
+                            conf_record = store.get_confirmation(pending_conf_id)
+                            total_inr = int(
+                                conf_record["total"]
+                                if conf_record is not None
+                                else (session.get("pending_total") or 0)
+                            )
+                            requires_hv = (
+                                bool(session.get("pending_requires_high_value", False))
+                                or (
+                                    conf_record is not None
+                                    and bool(conf_record.get("requires_high_value_confirm", False))
+                                )
+                                or total_inr > HIGH_VALUE_THRESHOLD
+                            )
+                            if requires_hv and (
+                                session.get("high_value_ack_confirmation_id") != pending_conf_id
+                                or hv_ack_set_this_turn
+                            ):
+                                hv_ack_set_this_turn = True
+                                session = store.update_chat_session(
+                                    sid,
+                                    {
+                                        "pending_requires_high_value": True,
+                                        "high_value_ack_confirmation_id": pending_conf_id,
+                                    },
+                                ) or session
+                                gate_block = _gate_error(
+                                    "HIGH_VALUE_SECOND_CONFIRM_REQUIRED",
+                                    f"Order total ₹{total_inr} exceeds ₹{HIGH_VALUE_THRESHOLD}. "
+                                    "First confirmation recorded. Ask the user for ONE more "
+                                    f"explicit confirmation mentioning ₹{total_inr} before "
+                                    "calling place_order(confirm_high_value=True).",
+                                    {
+                                        "confirmation_id": pending_conf_id,
+                                        "total": total_inr,
+                                        "threshold": HIGH_VALUE_THRESHOLD,
+                                    },
+                                )
 
-                    if gate_block is not None:
-                        blocked_by_gate = True
-                        parsed_result = gate_block
-                        is_error = True
+                        if gate_block is not None:
+                            blocked_by_gate = True
+                            parsed_result = gate_block
+                            is_error = True
+                        else:
+                            mcp_res = await mcp_session.call_tool(tool_name, tool_args)
+                            parsed_result, is_error = _parse_mcp_result(mcp_res)
                     else:
                         mcp_res = await mcp_session.call_tool(tool_name, tool_args)
                         parsed_result, is_error = _parse_mcp_result(mcp_res)
-                else:
-                    mcp_res = await mcp_session.call_tool(tool_name, tool_args)
-                    parsed_result, is_error = _parse_mcp_result(mcp_res)
 
-                call_duration_ms = int((time.perf_counter() - call_started) * 1000)
+                    call_duration_ms = int((time.perf_counter() - call_started) * 1000)
 
-                # Track state transitions based on real MCP tool outcomes
-                if not is_error:
-                    if tool_name == "add_to_cart":
-                        latest_cart = parsed_result
-                        session = store.update_chat_session(
-                            sid,
-                            {
-                                "pending_confirmation_id": None,
-                                "pending_total": None,
-                                "pending_requires_high_value": False,
-                                "high_value_ack_confirmation_id": None,
-                            },
-                        ) or session
-                        yield ("cart_update", parsed_result)
-                    elif tool_name == "view_cart":
-                        latest_cart = parsed_result
-                    elif tool_name == "preview_order":
-                        preview_called_this_turn = True
-                        latest_preview = parsed_result
-                        session = store.update_chat_session(
-                            sid,
-                            {
-                                "pending_confirmation_id": parsed_result.get("confirmation_id"),
-                                "pending_total": int(parsed_result.get("total", 0)),
-                                "pending_requires_high_value": bool(
-                                    parsed_result.get("requires_high_value_confirm", False)
-                                ),
-                                "high_value_ack_confirmation_id": None,
-                            },
-                        ) or session
-                    elif tool_name == "place_order":
-                        placed_order = parsed_result
-                        session = store.update_chat_session(
-                            sid,
-                            {
-                                "pending_confirmation_id": None,
-                                "pending_total": None,
-                                "pending_requires_high_value": False,
-                                "high_value_ack_confirmation_id": None,
-                            },
-                        ) or session
-                        fresh_cart_res = await mcp_session.call_tool("view_cart", {})
-                        fresh_cart, fresh_err = _parse_mcp_result(fresh_cart_res)
-                        if not fresh_err:
-                            latest_cart = fresh_cart
-                            yield ("cart_update", fresh_cart)
+                    # Track state transitions based on real MCP tool outcomes
+                    if not is_error:
+                        if tool_name == "add_to_cart":
+                            latest_cart = parsed_result
+                            session = store.update_chat_session(
+                                sid,
+                                {
+                                    "pending_confirmation_id": None,
+                                    "pending_total": None,
+                                    "pending_requires_high_value": False,
+                                    "high_value_ack_confirmation_id": None,
+                                },
+                            ) or session
+                            yield ("cart_update", parsed_result)
+                        elif tool_name == "view_cart":
+                            latest_cart = parsed_result
+                        elif tool_name == "preview_order":
+                            preview_called_this_turn = True
+                            latest_preview = parsed_result
+                            session = store.update_chat_session(
+                                sid,
+                                {
+                                    "pending_confirmation_id": parsed_result.get("confirmation_id"),
+                                    "pending_total": int(parsed_result.get("total", 0)),
+                                    "pending_requires_high_value": bool(
+                                        parsed_result.get("requires_high_value_confirm", False)
+                                    ),
+                                    "high_value_ack_confirmation_id": None,
+                                },
+                            ) or session
+                        elif tool_name == "place_order":
+                            placed_order = parsed_result
+                            session = store.update_chat_session(
+                                sid,
+                                {
+                                    "pending_confirmation_id": None,
+                                    "pending_total": None,
+                                    "pending_requires_high_value": False,
+                                    "high_value_ack_confirmation_id": None,
+                                },
+                            ) or session
+                            fresh_cart_res = await mcp_session.call_tool("view_cart", {})
+                            fresh_cart, fresh_err = _parse_mcp_result(fresh_cart_res)
+                            if not fresh_err:
+                                latest_cart = fresh_cart
+                                yield ("cart_update", fresh_cart)
 
-                if blocked_by_gate or is_error:
-                    err_code = str(parsed_result.get("code") or parsed_result.get("error") or "")
-                    if blocked_by_gate or err_code in {
-                        "DIET_VIOLATION",
-                        "ALLERGEN_VIOLATION",
-                        "RESTAURANT_CLOSED",
-                        "HIGH_VALUE_CONFIRM_REQUIRED",
-                        "HIGH_VALUE_SECOND_CONFIRM_REQUIRED",
-                        "CONFIRMATION_TURN_REQUIRED",
-                        "CONFIRMATION_INTENT_REQUIRED",
-                        "NO_PENDING_PREVIEW",
-                        "CONFIRMATION_MISMATCH",
-                        "CONFIRMATION_EXPIRED",
-                        "CONFIRMATION_ALREADY_USED",
-                        "CART_CHANGED",
-                    }:
-                        log_event(
-                            logger,
-                            logging.WARNING,
-                            "guardrail.rejected",
-                            f"Tool {tool_name} rejected by guardrail: {err_code or 'error'}",
-                            source="agent",
-                            tool_name=tool_name,
-                            code=err_code or "GUARDRAIL_ERROR",
-                            blocked_by_gate=blocked_by_gate,
-                            user_id=user["id"],
-                            session_id=sid,
+                    if blocked_by_gate or is_error:
+                        err_code = str(
+                            parsed_result.get("code") or parsed_result.get("error") or ""
                         )
+                        if blocked_by_gate or err_code in {
+                            "DIET_VIOLATION",
+                            "ALLERGEN_VIOLATION",
+                            "RESTAURANT_CLOSED",
+                            "HIGH_VALUE_CONFIRM_REQUIRED",
+                            "HIGH_VALUE_SECOND_CONFIRM_REQUIRED",
+                            "CONFIRMATION_TURN_REQUIRED",
+                            "CONFIRMATION_INTENT_REQUIRED",
+                            "NO_PENDING_PREVIEW",
+                            "CONFIRMATION_MISMATCH",
+                            "CONFIRMATION_EXPIRED",
+                            "CONFIRMATION_ALREADY_USED",
+                            "CART_CHANGED",
+                        }:
+                            log_event(
+                                logger,
+                                logging.WARNING,
+                                "guardrail.rejected",
+                                f"Tool {tool_name} rejected by guardrail: {err_code or 'error'}",
+                                source="agent",
+                                tool_name=tool_name,
+                                code=err_code or "GUARDRAIL_ERROR",
+                                blocked_by_gate=blocked_by_gate,
+                                user_id=user["id"],
+                                session_id=sid,
+                            )
 
-                call_record = {
-                    "name": tool_name,
-                    "args": tool_args,
-                    "result": parsed_result,
-                    "is_error": is_error,
-                    "blocked_by_gate": blocked_by_gate,
-                    "duration_ms": call_duration_ms,
-                }
-                tool_calls_log.append(call_record)
-                yield ("tool_result", call_record)
+                    call_record = {
+                        "name": tool_name,
+                        "args": tool_args,
+                        "result": parsed_result,
+                        "is_error": is_error,
+                        "blocked_by_gate": blocked_by_gate,
+                        "duration_ms": call_duration_ms,
+                    }
+                    tool_calls_log.append(call_record)
+                    in_flight_tool = None
+                    yield ("tool_result", call_record)
 
-                fn_response_parts.append(
-                    types.Part.from_function_response(
-                        name=tool_name,
-                        response=parsed_result,
+                    fn_response_parts.append(
+                        types.Part.from_function_response(
+                            name=tool_name,
+                            response=parsed_result,
+                        )
                     )
-                )
 
-            contents.append(types.Content(role="user", parts=fn_response_parts))
+                contents.append(types.Content(role="user", parts=fn_response_parts))
 
-        # If user confirmed a pending high-value preview on a later turn and LLM politely asked
-        # for second confirmation without calling place_order, still record the first ack.
-        if (
-            not preview_called_this_turn
-            and not place_order_attempted_this_turn
-            and user_has_confirm_intent
-            and pending_before is not None
-            and pending_before["requires_high_value_confirm"]
-            and not pending_before["awaiting_second_confirm"]
-            and session.get("pending_confirmation_id") == pending_before["confirmation_id"]
-        ):
-            session = store.update_chat_session(
-                sid,
-                {"high_value_ack_confirmation_id": pending_before["confirmation_id"]},
-            ) or session
+            # If user confirmed a pending high-value preview on a later turn and LLM politely asked
+            # for second confirmation without calling place_order, still record the first ack.
+            if (
+                not preview_called_this_turn
+                and not place_order_attempted_this_turn
+                and user_has_confirm_intent
+                and pending_before is not None
+                and pending_before["requires_high_value_confirm"]
+                and not pending_before["awaiting_second_confirm"]
+                and session.get("pending_confirmation_id") == pending_before["confirmation_id"]
+            ):
+                session = store.update_chat_session(
+                    sid,
+                    {"high_value_ack_confirmation_id": pending_before["confirmation_id"]},
+                ) or session
 
-        if latest_cart is None:
-            view_res = await mcp_session.call_tool("view_cart", {})
-            view_data, view_err = _parse_mcp_result(view_res)
-            latest_cart = view_data if not view_err else commerce.view_cart(store, user)
+            if latest_cart is None:
+                view_res = await mcp_session.call_tool("view_cart", {})
+                view_data, view_err = _parse_mcp_result(view_res)
+                latest_cart = view_data if not view_err else commerce.view_cart(store, user)
+    except (BaseExceptionGroup, Exception) as exc:
+        root_exc = unwrap_exception_group(exc)
+        err_code = type(root_exc).__name__
+        err_msg = str(root_exc) or err_code
+        log_fields: dict[str, Any] = {
+            "session_id": sid,
+            "user_id": user["id"],
+            "error_type": err_code,
+            "error_message": err_msg,
+            "in_flight_tool": in_flight_tool["name"] if in_flight_tool else None,
+        }
+        if isinstance(exc, BaseExceptionGroup):
+            log_fields["group_leaf_types"] = [
+                type(leaf).__name__ for leaf in _iter_exception_leaves(exc)
+            ]
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.mcp_error",
+            f"MCP session failed: {err_code}: {err_msg}",
+            **log_fields,
+        )
+        if in_flight_tool is not None:
+            call_duration_ms = int((time.perf_counter() - in_flight_tool["started"]) * 1000)
+            error_record = {
+                "name": in_flight_tool["name"],
+                "args": in_flight_tool["args"],
+                "result": _gate_error(err_code, err_msg),
+                "is_error": True,
+                "blocked_by_gate": False,
+                "duration_ms": call_duration_ms,
+            }
+            tool_calls_log.append(error_record)
+            in_flight_tool = None
+            yield ("tool_result", error_record)
+        if root_exc is not exc:
+            raise root_exc from exc
+        raise
 
     if not final_reply:
         if latest_preview is not None:
