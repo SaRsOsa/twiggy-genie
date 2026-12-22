@@ -32,6 +32,61 @@ flowchart LR
 
 ---
 
+## Data Model (11 Postgres Tables)
+
+All tables and indexes are created idempotently by `init_schema()` in `backend/db/schema.py` (PgBouncer-safe `prepare_threshold=None`).
+
+```mermaid
+erDiagram
+    users ||--o{ cart_items : has
+    users ||--o{ order_confirmations : creates
+    users ||--o{ orders : places
+    users ||--o{ chat_sessions : owns
+    users ||--o{ chat_messages : sends
+    users ||--o{ group_orders : hosts
+    restaurants ||--o{ dishes : serves
+    restaurants ||--o{ cart_items : holds
+    restaurants ||--o{ orders : fulfills
+    restaurants ||--o{ group_orders : hosts_for
+    dishes ||--o{ cart_items : referenced_in
+    dishes ||--o{ order_items : snapshotted_in
+    dishes ||--o{ group_order_items : added_to
+    order_confirmations ||--o| orders : authorizes
+    orders ||--o{ order_items : contains
+    orders ||--o| group_orders : settles
+    chat_sessions ||--o{ chat_messages : logs
+    group_orders ||--o{ group_order_items : collects
+```
+
+| # | Table | Primary Key | Foreign Keys / Key Constraints | Purpose |
+|---|-------|-------------|--------------------------------|---------|
+| 1 | `users` | `id` | Unique `email`; `CHECK (diet IN ('veg','jain','eggetarian','nonveg'))`; `allergens TEXT[]`; `default_budget >= 0`; `is_eval` | Authenticated, guest, and eval users with authoritative delivery `address`/`lat`/`lng` |
+| 2 | `restaurants` | `id` (`R001`–`R120`) | `price_band BETWEEN 1 AND 3`; `is_open`; indexed on `city`, `cuisine` | Seeded catalog with untrusted descriptions sanitized before LLM exposure |
+| 3 | `dishes` | `id` (`D0001`–`D3000`) | FK `restaurant_id -> restaurants(id) ON DELETE CASCADE`; `veg_type IN ('veg','egg','nonveg')`; `jain_friendly`; `spice_level 0..5`; `allergens TEXT[]`; `price >= 0` | Menu items evaluated deterministically against user diet and allergens |
+| 4 | `cart_items` | `id` (`BIGSERIAL`) | FKs `user_id`, `dish_id`, `restaurant_id`; `UNIQUE (user_id, dish_id)`; `quantity > 0` | Active single-restaurant cart per user |
+| 5 | `order_confirmations` | `confirmation_id` | FK `user_id -> users(id)`; `cart_hash`; `requires_high_value_confirm`; `expires_at`; `used_at` | Single-use 10-minute TTL confirmation snapshots bound to user and cart hash |
+| 6 | `orders` | `id` | FKs `user_id`, `restaurant_id`, unique `confirmation_id -> order_confirmations(confirmation_id)`; `status` enum check; `delivery_address`/`lat`/`lng` snapshot | Placed orders with lifecycle state, totals, ETA, and cancellation fields |
+| 7 | `order_items` | `id` (`BIGSERIAL`) | FKs `order_id -> orders(id) ON DELETE CASCADE`, `dish_id -> dishes(id)`; `quantity > 0` | Immutable line-item price/name snapshot for each order |
+| 8 | `chat_sessions` | `id` | FK `user_id -> users(id) ON DELETE CASCADE`; `pending_confirmation_id`; `pending_total`; `pending_requires_high_value`; `high_value_ack_confirmation_id` | Multi-turn Genie conversation state and code-enforced confirmation tracking |
+| 9 | `chat_messages` | `id` (`BIGSERIAL`) | FKs `session_id -> chat_sessions(id)`, `user_id -> users(id)`; `role IN ('user','assistant')`; `tool_calls JSONB`; `metadata JSONB` | Persisted chat history and MCP tool trace per session |
+| 10 | `group_orders` | `code` (8-char) | FKs `host_user_id -> users(id)`, `restaurant_id -> restaurants(id)`, nullable `order_id -> orders(id)`; `status IN ('OPEN','PLACED','CANCELLED')`; `expires_at` | Shared group order room (2-hour TTL) linked to a single restaurant |
+| 11 | `group_order_items` | `id` (`BIGSERIAL`) | FKs `group_code -> group_orders(code) ON DELETE CASCADE`, `dish_id -> dishes(id)`; per-member `diet` check and `allergens TEXT[]`; `quantity > 0` | Participant items validated against each member's individual diet and allergens |
+
+---
+
+## Key Engineering Trade-Offs
+
+| Decision | What We Chose | Why / Trade-Off |
+|----------|---------------|-----------------|
+| **`asyncio.to_thread` for sync DB & Gemini SDK calls** (`backend/agent/genie.py`) | Offloaded synchronous `psycopg3` store calls and Gemini SDK inference to the default threadpool inside `stream_chat_turn`. | Prevents a slow LLM turn or DB round-trip from blocking FastAPI's event loop during concurrent SSE streams, `/health`, or `/mcp` requests. Trade-off: small threadpool overhead and connection-per-call semantics instead of rewriting the entire store layer to `AsyncConnection`. |
+| **Endpoint-driven order simulator** (`backend/commerce/service.py`, `POST /api/orders/{order_id}/advance`) | Deterministic elapsed-time step progression (`LIFECYCLE_STEP_SECONDS = 30` along `PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED`) plus an explicit advance endpoint that rejects transitions past `DELIVERED` or on `CANCELLED` orders. | Eliminates background worker/queue infrastructure on free-tier hosting and keeps tests deterministic. Trade-off: transitions are pull/endpoint-triggered rather than pushed via background schedulers. |
+| **Exact 8 MCP tools vs. REST for bonus/UI routes** (`backend/mcp_server/server.py`, `backend/api/main.py`) | `/mcp` exposes **strictly 8 tools**: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`. Group orders (`/api/group-orders/*`) and UI helpers (`/api/cart`, `/api/orders`, `/api/restaurants`) stay on REST. | Preserves exact evaluation-contract compliance and keeps the MCP tool surface compact and predictable for external MCP clients. Trade-off: bonus group-order actions are UI/REST-only rather than invokable from an external MCP client. |
+| **Pure ASGI logging middleware** (`StructuredLoggingMiddleware`) | Implemented raw ASGI middleware instead of Starlette's `BaseHTTPMiddleware`. | `BaseHTTPMiddleware` wraps responses in task-group memory streams, which can raise `anyio.EndOfStream` or `RuntimeError: No response returned.` on SSE and Streamable HTTP `/mcp` disconnects. |
+| **Stateless Streamable HTTP MCP** (`stateless_http=True`) | Per-request Bearer JWT identity bound via `contextvars`, zero in-memory MCP session state. | Render restarts and cold starts never drop client sessions; slightly higher per-request auth validation cost (negligible HS256 check). |
+| **PgBouncer-safe sync `psycopg3`** (`prepare_threshold=None`) | Disabled prepared statements and ran idempotent `init_schema()` during app lifespan. | Works reliably with Neon's transaction pooler and fresh databases with zero manual migration step. Trade-off: slightly less statement-caching optimization vs. direct persistent connections. |
+
+---
+
 ## Why `confirmation_id` Lives in Code (Not Prompts)
 
 Prompt-only confirmation instructions can be bypassed by prompt injections, retries, duplicate clicks, or stale context. Twiggy Genie enforces order confirmation transactionally in Postgres and in Python (`backend/commerce/service.py` + `backend/db/store.py`):

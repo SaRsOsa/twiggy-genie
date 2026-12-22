@@ -2,16 +2,22 @@
 
 AI food-ordering assistant built with **FastAPI**, the official **Python `mcp` SDK** (Streamable HTTP at `/mcp`), **Neon Postgres**, and **Next.js + Tailwind CSS**. Every safety rule—diet compatibility, allergen blocking, closed restaurants, budget warnings, single-use confirmation locks, and `> ₹2,000` double-confirmation—is enforced in deterministic Python and SQL, never prompt-only.
 
-- **Live Demo (Vercel):** `https://twiggy-genie-neon.vercel.app` *(update after deploy)*
-- **API & MCP Base URL (Render):** `https://twiggy-genie-api-nb98.onrender.com` *(update after deploy)*
+- **Live Demo (Vercel):** `https://twiggy-genie-neon.vercel.app`
+- **API & MCP Base URL (Render):** `https://twiggy-genie-api-nb98.onrender.com`
 - **MCP Endpoint:** `https://twiggy-genie-api-nb98.onrender.com/mcp` *(Streamable HTTP, Bearer JWT)*
 - **Architecture Deep Dive:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 
 ---
 
-## Quick Start for Judges & External MCP Clients
+## Test Logins & Quick Start for Judges
 
-### 1. Get a Test Token (`POST /api/eval/token`)
+### Option A: One-Click Demo / Guest Profile (Web UI)
+1. Open `https://twiggy-genie-neon.vercel.app`.
+2. Select a city (defaults to **Bengaluru**) and click **`Demo / Guest Profile`**.
+3. This creates a fresh isolated guest account (`veg`, allergen: `peanut`) and signs you straight into Genie—no credentials needed.
+4. You can also sign up or log in with any email and password from the same screen, and edit diet, allergens, city, address, or budget anytime in the profile panel.
+
+### Option B: Get a Test Bearer Token (`POST /api/eval/token`)
 
 Creates an isolated user with the city's default lat/lng address and returns a Bearer JWT usable on both REST endpoints and `/mcp`.
 
@@ -146,6 +152,33 @@ Intent #13: **`"a dessert under 150"`** — profile: `veg`, allergen: `tree_nut`
 
 ---
 
+## Feature Status Checklist
+
+| ID | Area | Status | Notes |
+|----|------|--------|-------|
+| `M1` | Data model, seeded catalog & auth | ✅ Done | 11 Postgres tables in Neon; idempotent seeder (`R001`–`R120`, `D0001`–`D3000`); signup/login, Demo/Guest profile, `POST /api/eval/token` |
+| `M2` | Remote MCP server (`/mcp`) | ✅ Done | Stateless Streamable HTTP (`stateless_http=True`), Bearer JWT auth, **exactly 8** typed tools |
+| `M3` | Deterministic commerce & cart flow | ✅ Done | Search, menu filtering, cart mutations (incl. remove/clear), haversine ETA, ₹40 delivery + 5% tax, `track_order`, `cancel_order`, endpoint-driven simulator |
+| `M4` | Genie agent & streaming UI | ✅ Done | Gemini-powered agent calling real `/mcp` over Streamable HTTP; SSE streaming (`/api/chat/stream`), Ask-vs-Act policy, live tool-trace |
+| `M5` | Evaluation harness & verification | ✅ Done | 30-intent end-to-end eval (`evals/eval_intents.py`): **`29/30` pass (`96.7%`)**, `0` constraint violations; Intent #13 fixed & re-verified (`PASS`) |
+| `M6` | Web app & production deployment | ✅ Done | Next.js + Tailwind on Vercel; FastAPI + `/mcp` Docker container on Render; Neon Postgres |
+| `G1` | Diet, allergen, closed-restaurant & injection guardrails | ✅ Done | Enforced in Python & SQL (`veg`/`jain`/`eggetarian`/`nonveg`, allergen synonyms, `egg` implied for `veg_type == 'egg'`, closed restaurant rejection, `<untrusted_restaurant_data>` wrapping, DB-only delivery address) |
+| `G2` | Single-use confirmation & high-value lock | ✅ Done | 10-min TTL `CFM-...`, user-bound, SHA-256 `cart_hash`, atomic `SELECT ... FOR UPDATE`, `> ₹2,000` double-confirmation turn gate |
+| `G3` | Observability & runtime resilience | ✅ Done | Structured JSON logs with `request_id` & secret redaction, pure ASGI logging middleware, `asyncio.to_thread` non-blocking calls, PgBouncer-safe schema init |
+| Bonus | Hinglish support | ✅ Done | Natural Hindi (Latin script) + English understanding, responses, and confirmation detection (`"haan order kar do"`, `"pakka"`) |
+| Bonus | Voice ordering (browser) | ✅ Done | Web Speech API STT (`en-IN` / `hi-IN`) and optional SpeechSynthesis TTS playback (`frontend/src/hooks/useVoice.ts`) |
+| Bonus | Group orders via shared link | ✅ Done | `/group/{code}` (8-char code, 2-hour TTL), per-member diet/allergen checks, exact rupee split of ₹40 fee + 5% tax, host-only placement |
+
+---
+
+## AI Usage Log
+
+- **Coding assistant:** **Antigravity** (used for scaffolding modules, refactoring backend/frontend code, writing unit/integration tests, documentation updates, and debugging deployment issues).
+- **Runtime model:** **Gemini Helium** (`gemini-helium`, configurable via `GEMINI_MODEL`) powers the Genie conversational agent and tool-calling loop over `/mcp`.
+- **Human contribution:** Product/architecture decisions, guardrail & eval-contract design, manual end-to-end UI and live-deployment testing, secret/config management, debugging production issues (e.g., event-loop blocking fixed with `asyncio.to_thread`, ASGI logging middleware for SSE/`/mcp`, all-in budget math on Intent #13), and final code/doc verification before submission.
+
+---
+
 ## Bonus Features Live
 - **Hinglish support:** Understands and responds naturally in Hindi (Latin script) and English, including Hinglish confirmations (e.g., `"haan order kar do"`, `"pakka"`).
 - **Browser Voice (`en-IN` / `hi-IN`):** Web Speech API speech-to-text input toggle and optional SpeechSynthesis text-to-speech playback (`frontend/src/hooks/useVoice.ts`).
@@ -156,8 +189,13 @@ Intent #13: **`"a dessert under 150"`** — profile: `veg`, allergen: `tree_nut`
 ## Local Development & Testing
 
 ### Environment Variables
-- **Backend (`.env`):** `DATABASE_URL`, `JWT_SECRET`, `GEMINI_API_KEY`, `GEMINI_MODEL` (default `gemini-helium`), `CORS_ORIGINS` (optional comma-separated origins; `localhost:3000` and `*.vercel.app` are allowed by default).
-- **Frontend (`frontend/.env.local`):** `NEXT_PUBLIC_API_URL=http://127.0.0.1:8000`
+Copy the provided example templates and fill in your local values (never commit real `.env` files):
+```bash
+cp .env.example .env
+cp frontend/.env.example frontend/.env.local
+```
+- **Backend ([`.env.example`](./.env.example) → `.env`):** `DATABASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL` (default `gemini-helium`), `JWT_SECRET`, `CORS_ORIGINS` (plus optional TTL, thinking-level, pricing, and `LOG_LEVEL` settings).
+- **Frontend ([`frontend/.env.example`](./frontend/.env.example) → `frontend/.env.local`):** `NEXT_PUBLIC_API_URL=http://127.0.0.1:8000`
 
 ### Seed & Run
 ```bash
