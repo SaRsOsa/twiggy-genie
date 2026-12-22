@@ -2,9 +2,9 @@
 
 AI food-ordering assistant built with **FastAPI**, the official **Python `mcp` SDK** (Streamable HTTP at `/mcp`), **Neon Postgres**, and **Next.js + Tailwind CSS**. Every safety rule—diet compatibility, allergen blocking, closed restaurants, budget warnings, single-use confirmation locks, and `> ₹2,000` double-confirmation—is enforced in deterministic Python and SQL, never prompt-only.
 
-- **Live Demo (Vercel):** `https://<YOUR-APP>.vercel.app` *(update after deploy)*
-- **API & MCP Base URL (Render):** `https://<YOUR-SERVICE>.onrender.com` *(update after deploy)*
-- **MCP Endpoint:** `https://<YOUR-SERVICE>.onrender.com/mcp` *(Streamable HTTP, Bearer JWT)*
+- **Live Demo (Vercel):** `https://twiggy-genie-neon.vercel.app` *(update after deploy)*
+- **API & MCP Base URL (Render):** `https://twiggy-genie-api-nb98.onrender.com` *(update after deploy)*
+- **MCP Endpoint:** `https://twiggy-genie-api-nb98.onrender.com/mcp` *(Streamable HTTP, Bearer JWT)*
 - **Architecture Deep Dive:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 
 ---
@@ -16,7 +16,7 @@ AI food-ordering assistant built with **FastAPI**, the official **Python `mcp` S
 Creates an isolated user with the city's default lat/lng address and returns a Bearer JWT usable on both REST endpoints and `/mcp`.
 
 ```bash
-curl -sS -X POST "https://<YOUR-SERVICE>.onrender.com/api/eval/token" \
+curl -sS -X POST "https://twiggy-genie-api-nb98.onrender.com/api/eval/token" \
   -H "Content-Type: application/json" \
   -d '{
     "diet": "veg",
@@ -46,7 +46,7 @@ The remote MCP server speaks **Streamable HTTP** (`stateless_http=True`) and req
 npx @modelcontextprotocol/inspector
 ```
 - Transport: **Streamable HTTP**
-- URL: `https://<YOUR-SERVICE>.onrender.com/mcp`
+- URL: `https://twiggy-genie-api-nb98.onrender.com/mcp`
 - Header: `Authorization: Bearer <YOUR_BEARER_TOKEN>`
 
 #### Cursor (`~/.cursor/mcp.json` or `.cursor/mcp.json`)
@@ -54,7 +54,7 @@ npx @modelcontextprotocol/inspector
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "https://<YOUR-SERVICE>.onrender.com/mcp",
+      "url": "https://twiggy-genie-api-nb98.onrender.com/mcp",
       "headers": {
         "Authorization": "Bearer <YOUR_BEARER_TOKEN>"
       }
@@ -73,7 +73,7 @@ Using `mcp-remote` to connect to a Bearer-authenticated Streamable HTTP endpoint
       "args": [
         "-y",
         "mcp-remote",
-        "https://<YOUR-SERVICE>.onrender.com/mcp",
+        "https://twiggy-genie-api-nb98.onrender.com/mcp",
         "--header",
         "Authorization: Bearer <YOUR_BEARER_TOKEN>"
       ]
