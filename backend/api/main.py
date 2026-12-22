@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -30,6 +31,8 @@ from backend.auth.security import (
 from backend.commerce import group_orders as group_service
 from backend.commerce import service as commerce
 from backend.commerce.service import CommerceError
+from backend.config import DATABASE_URL
+from backend.db.schema import init_schema
 from backend.db.store import PostgresStore, Store, StoreError
 from backend.guardrails.checks import GuardrailError, normalize_allergens, normalize_diet
 from backend.logging_config import configure_logging, get_logger, log_event, request_id_var
@@ -198,6 +201,16 @@ def _group_error_response(
     )
 
 
+def _get_cors_origins() -> list[str]:
+    origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    raw = os.getenv("CORS_ORIGINS", "")
+    for item in raw.split(","):
+        origin = item.strip().rstrip("/")
+        if origin and origin not in origins:
+            origins.append(origin)
+    return origins
+
+
 def create_app(
     store: Store | None = None,
     llm_caller: LLMCaller | None = None,
@@ -209,6 +222,33 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if isinstance(resolved_store, PostgresStore):
+            effective_dsn = resolved_store._dsn or DATABASE_URL
+            if effective_dsn:
+                try:
+                    init_schema(dsn=effective_dsn)
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "db.schema_ready",
+                        "Database schema verified (idempotent IF NOT EXISTS).",
+                    )
+                except Exception as exc:
+                    log_event(
+                        logger,
+                        logging.ERROR,
+                        "db.schema_init_failed",
+                        f"Database schema initialization failed: {exc}",
+                        error_type=type(exc).__name__,
+                    )
+                    raise
+            else:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "db.schema_skipped",
+                    "DATABASE_URL is not configured; skipping startup init_schema.",
+                )
         async with mcp_bundle.server.session_manager.run():
             yield
 
@@ -267,7 +307,8 @@ def create_app(
 
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_get_cors_origins(),
+        allow_origin_regex=r"https://.*\.vercel\.app",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

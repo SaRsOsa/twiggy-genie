@@ -197,17 +197,25 @@ def configure_logging(
 
     resolved_file = log_file or LOG_FILE
     if not _has_twiggy_handler(target_logger, "file"):
-        resolved_file.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = RotatingFileHandler(
-            resolved_file,
-            maxBytes=MAX_LOG_BYTES,
-            backupCount=BACKUP_COUNT,
-            encoding="utf-8",
-        )
-        file_handler.setFormatter(formatter)
-        file_handler.setLevel(resolved_level)
-        setattr(file_handler, _HANDLER_MARKER, "file")
-        target_logger.addHandler(file_handler)
+        try:
+            resolved_file.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                resolved_file,
+                maxBytes=MAX_LOG_BYTES,
+                backupCount=BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            file_handler.setLevel(resolved_level)
+            setattr(file_handler, _HANDLER_MARKER, "file")
+            target_logger.addHandler(file_handler)
+        except OSError as exc:
+            target_logger.warning(
+                "File logging unavailable (%s); continuing with stdout only: %s",
+                resolved_file,
+                exc,
+                extra={"event": "logging.file_disabled"},
+            )
 
     return target_logger
 
