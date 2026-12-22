@@ -301,3 +301,85 @@ export type ChatSseHandlers = {
   onDone?: (payload: SseDoneEvent) => void;
   onError?: (payload: SseErrorEvent) => void;
 };
+
+export interface RestaurantsResponse {
+  city: string;
+  count: number;
+  restaurants: PublicRestaurant[];
+}
+
+export interface GroupMenuDish {
+  id: string;
+  restaurant_id: string;
+  name: string;
+  veg_type: string;
+  jain_friendly: boolean;
+  spice_level: number;
+  allergens: string[];
+  price: number;
+  prep_minutes: number;
+  rating: number;
+}
+
+export interface GroupOrderItem {
+  id: number;
+  member_name: string;
+  diet: Diet;
+  allergens: string[];
+  dish_id: string;
+  dish_name: string;
+  veg_type: string;
+  jain_friendly: boolean;
+  spice_level: number;
+  dish_allergens: string[];
+  unit_price: number;
+  quantity: number;
+  line_total: number;
+  prep_minutes: number;
+  created_at: string | null;
+}
+
+export interface GroupMemberSplit {
+  member_name: string;
+  diet: Diet;
+  allergens: string[];
+  items: GroupOrderItem[];
+  item_count: number;
+  subtotal: number;
+  delivery_share: number;
+  tax_share: number;
+  total: number;
+}
+
+export interface GroupOrderSummary {
+  code: string;
+  share_path: string;
+  status: "OPEN" | "PLACED" | "CANCELLED";
+  is_expired: boolean;
+  expires_at: string | null;
+  created_at: string | null;
+  order_id: string | null;
+  order_status: string | null;
+  host_user_id: string;
+  host_name: string;
+  is_host: boolean;
+  restaurant: PublicRestaurant;
+  menu: GroupMenuDish[];
+  items: GroupOrderItem[];
+  members: GroupMemberSplit[];
+  item_count: number;
+  member_count: number;
+  subtotal: number;
+  delivery_fee: number;
+  taxes: number;
+  total: number;
+  delivery_fee_rate: number;
+  tax_rate: number;
+  high_value_threshold: number;
+  requires_high_value_confirm: boolean;
+}
+
+export interface PlaceGroupOrderResponse {
+  group: GroupOrderSummary;
+  order: OrderRecord;
+}

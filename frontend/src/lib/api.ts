@@ -8,10 +8,14 @@ import type {
   CartState,
   ChatHistoryResponse,
   ChatSseHandlers,
+  Diet,
+  GroupOrderSummary,
   LoginPayload,
   OrderRecord,
   OrdersResponse,
+  PlaceGroupOrderResponse,
   ProfileUpdatePayload,
+  RestaurantsResponse,
   SignupPayload,
   SseAssistantMessageEvent,
   SseDoneEvent,
@@ -160,6 +164,90 @@ export function fetchCart(token?: string | null): Promise<CartState> {
 
 export function fetchOrders(token?: string | null): Promise<OrdersResponse> {
   return apiFetch<OrdersResponse>("/api/orders", { method: "GET" }, token);
+}
+
+export function fetchRestaurants(
+  params?: { city?: string; openOnly?: boolean; limit?: number; query?: string },
+  token?: string | null,
+): Promise<RestaurantsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.city) qs.set("city", params.city);
+  if (params?.openOnly) qs.set("open_only", "true");
+  if (params?.limit) qs.set("limit", String(params.limit));
+  if (params?.query) qs.set("query", params.query);
+  const query = qs.toString();
+  return apiFetch<RestaurantsResponse>(
+    `/api/restaurants${query ? `?${query}` : ""}`,
+    { method: "GET" },
+    token,
+  );
+}
+
+export function createGroupOrder(
+  restaurantId: string,
+  token?: string | null,
+): Promise<GroupOrderSummary> {
+  return apiFetch<GroupOrderSummary>(
+    "/api/group-orders",
+    { method: "POST", body: JSON.stringify({ restaurant_id: restaurantId }) },
+    token,
+  );
+}
+
+export function fetchGroupOrder(
+  code: string,
+  token?: string | null,
+): Promise<GroupOrderSummary> {
+  return apiFetch<GroupOrderSummary>(
+    `/api/group-orders/${encodeURIComponent(code)}`,
+    { method: "GET" },
+    token,
+  );
+}
+
+export function addGroupOrderItem(
+  code: string,
+  payload: {
+    member_name: string;
+    diet: Diet;
+    allergens: string[];
+    dish_id: string;
+    quantity: number;
+  },
+  token?: string | null,
+): Promise<GroupOrderSummary> {
+  return apiFetch<GroupOrderSummary>(
+    `/api/group-orders/${encodeURIComponent(code)}/items`,
+    { method: "POST", body: JSON.stringify(payload) },
+    token,
+  );
+}
+
+export function deleteGroupOrderItem(
+  code: string,
+  itemId: number,
+  token?: string | null,
+): Promise<GroupOrderSummary> {
+  return apiFetch<GroupOrderSummary>(
+    `/api/group-orders/${encodeURIComponent(code)}/items/${itemId}`,
+    { method: "DELETE" },
+    token,
+  );
+}
+
+export function placeGroupOrder(
+  code: string,
+  confirmHighValue: boolean,
+  token?: string | null,
+): Promise<PlaceGroupOrderResponse> {
+  return apiFetch<PlaceGroupOrderResponse>(
+    `/api/group-orders/${encodeURIComponent(code)}/place`,
+    {
+      method: "POST",
+      body: JSON.stringify({ confirm_high_value: confirmHighValue }),
+    },
+    token,
+  );
 }
 
 export function advanceOrderStatus(

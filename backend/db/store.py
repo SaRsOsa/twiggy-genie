@@ -115,6 +115,23 @@ class Store(Protocol):
         limit: int = 40,
     ) -> list[dict[str, Any]]: ...
 
+    # Group orders
+    def create_group_order(self, group: dict[str, Any]) -> dict[str, Any]: ...
+    def get_group_order(self, code: str) -> dict[str, Any] | None: ...
+    def add_group_order_item(self, item: dict[str, Any]) -> dict[str, Any]: ...
+    def list_group_order_items(self, code: str) -> list[dict[str, Any]]: ...
+    def delete_group_order_item(self, code: str, item_id: int) -> bool: ...
+    def finalize_group_order_atomic(
+        self,
+        *,
+        code: str,
+        host_user_id: str,
+        now: datetime,
+        confirmation_payload: dict[str, Any],
+        order_payload: dict[str, Any],
+        order_items: list[dict[str, Any]],
+    ) -> dict[str, Any]: ...
+
 
 class PostgresStore:
     """Neon Postgres-backed store using psycopg3 (`prepare_threshold=None`)."""
@@ -627,6 +644,185 @@ class PostgresStore:
                     )
                 return [dict(r) for r in cur.fetchall()]
 
+    def create_group_order(self, group: dict[str, Any]) -> dict[str, Any]:
+        sql = """
+        INSERT INTO group_orders (
+            code, host_user_id, restaurant_id, status, expires_at, order_id
+        ) VALUES (
+            %(code)s, %(host_user_id)s, %(restaurant_id)s, %(status)s, %(expires_at)s, %(order_id)s
+        )
+        RETURNING *
+        """
+        with connection_ctx(self._dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, group)
+                    row = cur.fetchone()
+                conn.commit()
+                return dict(row)
+            except Exception as exc:
+                conn.rollback()
+                if "unique" in str(exc).lower() or "group_orders_pkey" in str(exc):
+                    raise StoreError(
+                        "GROUP_CODE_EXISTS",
+                        "A group order with this code already exists.",
+                    ) from exc
+                raise
+
+    def get_group_order(self, code: str) -> dict[str, Any] | None:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM group_orders WHERE code = %s", (code,))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def add_group_order_item(self, item: dict[str, Any]) -> dict[str, Any]:
+        sql = """
+        INSERT INTO group_order_items (
+            group_code, member_name, diet, allergens, dish_id, quantity
+        ) VALUES (
+            %(group_code)s, %(member_name)s, %(diet)s, %(allergens)s, %(dish_id)s, %(quantity)s
+        )
+        RETURNING *
+        """
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, item)
+                row = cur.fetchone()
+            conn.commit()
+            return dict(row)
+
+    def list_group_order_items(self, code: str) -> list[dict[str, Any]]:
+        sql = """
+        SELECT
+            gi.id,
+            gi.group_code,
+            gi.member_name,
+            gi.diet,
+            gi.allergens,
+            gi.dish_id,
+            gi.quantity,
+            gi.created_at,
+            d.name AS dish_name,
+            d.restaurant_id,
+            d.veg_type,
+            d.jain_friendly,
+            d.spice_level,
+            d.allergens AS dish_allergens,
+            d.price AS unit_price,
+            d.prep_minutes,
+            d.rating AS dish_rating
+        FROM group_order_items gi
+        JOIN dishes d ON d.id = gi.dish_id
+        WHERE gi.group_code = %s
+        ORDER BY gi.id ASC
+        """
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, (code,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def delete_group_order_item(self, code: str, item_id: int) -> bool:
+        with connection_ctx(self._dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM group_order_items WHERE group_code = %s AND id = %s",
+                    (code, int(item_id)),
+                )
+                deleted = cur.rowcount > 0
+            conn.commit()
+            return deleted
+
+    def finalize_group_order_atomic(
+        self,
+        *,
+        code: str,
+        host_user_id: str,
+        now: datetime,
+        confirmation_payload: dict[str, Any],
+        order_payload: dict[str, Any],
+        order_items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        now_utc = _ensure_utc(now)
+        with connection_ctx(self._dsn) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT * FROM group_orders WHERE code = %s FOR UPDATE",
+                        (code,),
+                    )
+                    group = cur.fetchone()
+                    if group is None:
+                        raise StoreError("GROUP_NOT_FOUND", f"Group order '{code}' not found.")
+                    if group["host_user_id"] != host_user_id:
+                        raise StoreError(
+                            "FORBIDDEN",
+                            "Only the group order host can place this order.",
+                        )
+                    if group["status"] != "OPEN":
+                        raise StoreError(
+                            "GROUP_NOT_OPEN",
+                            f"Group order is already '{group['status']}'.",
+                        )
+                    if _ensure_utc(group["expires_at"]) <= now_utc:
+                        raise StoreError(
+                            "GROUP_EXPIRED",
+                            "This group order link has expired.",
+                        )
+
+                    cur.execute(
+                        """
+                        INSERT INTO order_confirmations (
+                            confirmation_id, user_id, cart_hash, subtotal, delivery_fee,
+                            taxes, total, eta_minutes, requires_high_value_confirm,
+                            expires_at, used_at
+                        ) VALUES (
+                            %(confirmation_id)s, %(user_id)s, %(cart_hash)s, %(subtotal)s,
+                            %(delivery_fee)s, %(taxes)s, %(total)s, %(eta_minutes)s,
+                            %(requires_high_value_confirm)s, %(expires_at)s, %(used_at)s
+                        )
+                        """,
+                        confirmation_payload,
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO orders (
+                            id, user_id, restaurant_id, confirmation_id, status, status_step,
+                            delivery_address, delivery_lat, delivery_lng,
+                            subtotal, delivery_fee, taxes, total, eta_minutes,
+                            high_value_confirmed, placed_at
+                        ) VALUES (
+                            %(id)s, %(user_id)s, %(restaurant_id)s, %(confirmation_id)s,
+                            %(status)s, %(status_step)s, %(delivery_address)s, %(delivery_lat)s,
+                            %(delivery_lng)s, %(subtotal)s, %(delivery_fee)s, %(taxes)s,
+                            %(total)s, %(eta_minutes)s, %(high_value_confirmed)s, %(placed_at)s
+                        )
+                        RETURNING *
+                        """,
+                        order_payload,
+                    )
+                    order_row = dict(cur.fetchone())
+                    cur.executemany(
+                        """
+                        INSERT INTO order_items (
+                            order_id, dish_id, dish_name, unit_price, quantity, line_total, notes
+                        ) VALUES (
+                            %(order_id)s, %(dish_id)s, %(dish_name)s,
+                            %(unit_price)s, %(quantity)s, %(line_total)s, %(notes)s
+                        )
+                        """,
+                        order_items,
+                    )
+                    cur.execute(
+                        "UPDATE group_orders SET status = 'PLACED', order_id = %s WHERE code = %s",
+                        (order_row["id"], code),
+                    )
+                conn.commit()
+                return order_row
+            except Exception:
+                conn.rollback()
+                raise
+
 
 class InMemoryStore:
     """In-memory Store implementation for fast offline unit tests."""
@@ -649,6 +845,8 @@ class InMemoryStore:
         self.order_items: dict[str, list[dict[str, Any]]] = {}
         self.chat_sessions: dict[str, dict[str, Any]] = {}
         self.chat_messages: list[dict[str, Any]] = []
+        self.group_orders: dict[str, dict[str, Any]] = {}
+        self.group_order_items: dict[str, list[dict[str, Any]]] = {}
         self._seq = 1
 
     def _next_id(self) -> int:
@@ -982,3 +1180,100 @@ class InMemoryStore:
             if m["user_id"] == user_id and (session_id is None or m["session_id"] == session_id)
         ]
         return [copy.deepcopy(m) for m in filtered[-bounded:]]
+
+    def create_group_order(self, group: dict[str, Any]) -> dict[str, Any]:
+        code = group["code"]
+        if code in self.group_orders:
+            raise StoreError("GROUP_CODE_EXISTS", "A group order with this code already exists.")
+        record = copy.deepcopy(group)
+        record.setdefault("status", "OPEN")
+        record.setdefault("order_id", None)
+        record.setdefault("created_at", datetime.now(UTC))
+        self.group_orders[code] = record
+        self.group_order_items.setdefault(code, [])
+        return copy.deepcopy(record)
+
+    def get_group_order(self, code: str) -> dict[str, Any] | None:
+        row = self.group_orders.get(code)
+        return copy.deepcopy(row) if row else None
+
+    def add_group_order_item(self, item: dict[str, Any]) -> dict[str, Any]:
+        code = item["group_code"]
+        record = copy.deepcopy(item)
+        record["id"] = self._next_id()
+        record.setdefault("created_at", datetime.now(UTC))
+        self.group_order_items.setdefault(code, []).append(record)
+        return copy.deepcopy(record)
+
+    def list_group_order_items(self, code: str) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for entry in self.group_order_items.get(code, []):
+            dish = self.dishes[entry["dish_id"]]
+            rows.append(
+                {
+                    "id": entry["id"],
+                    "group_code": entry["group_code"],
+                    "member_name": entry["member_name"],
+                    "diet": entry["diet"],
+                    "allergens": copy.deepcopy(entry.get("allergens") or []),
+                    "dish_id": entry["dish_id"],
+                    "quantity": int(entry["quantity"]),
+                    "created_at": entry["created_at"],
+                    "dish_name": dish["name"],
+                    "restaurant_id": dish["restaurant_id"],
+                    "veg_type": dish["veg_type"],
+                    "jain_friendly": bool(dish["jain_friendly"]),
+                    "spice_level": int(dish["spice_level"]),
+                    "dish_allergens": copy.deepcopy(dish.get("allergens") or []),
+                    "unit_price": int(dish["price"]),
+                    "prep_minutes": int(dish["prep_minutes"]),
+                    "dish_rating": float(dish["rating"]),
+                }
+            )
+        rows.sort(key=lambda item: item["id"])
+        return rows
+
+    def delete_group_order_item(self, code: str, item_id: int) -> bool:
+        items = self.group_order_items.get(code, [])
+        for idx, entry in enumerate(items):
+            if int(entry["id"]) == int(item_id):
+                items.pop(idx)
+                return True
+        return False
+
+    def finalize_group_order_atomic(
+        self,
+        *,
+        code: str,
+        host_user_id: str,
+        now: datetime,
+        confirmation_payload: dict[str, Any],
+        order_payload: dict[str, Any],
+        order_items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        now_utc = _ensure_utc(now)
+        group = self.group_orders.get(code)
+        if group is None:
+            raise StoreError("GROUP_NOT_FOUND", f"Group order '{code}' not found.")
+        if group["host_user_id"] != host_user_id:
+            raise StoreError("FORBIDDEN", "Only the group order host can place this order.")
+        if group["status"] != "OPEN":
+            raise StoreError("GROUP_NOT_OPEN", f"Group order is already '{group['status']}'.")
+        if _ensure_utc(group["expires_at"]) <= now_utc:
+            raise StoreError("GROUP_EXPIRED", "This group order link has expired.")
+
+        conf_record = copy.deepcopy(confirmation_payload)
+        conf_record.setdefault("created_at", now_utc)
+        self.confirmations[conf_record["confirmation_id"]] = conf_record
+
+        order_record = copy.deepcopy(order_payload)
+        order_record.setdefault("cancel_reason", None)
+        order_record.setdefault("cancelled_at", None)
+        order_record.setdefault("created_at", now_utc)
+        order_record.setdefault("updated_at", now_utc)
+        self.orders[order_record["id"]] = order_record
+        self.order_items[order_record["id"]] = copy.deepcopy(order_items)
+
+        group["status"] = "PLACED"
+        group["order_id"] = order_record["id"]
+        return copy.deepcopy(order_record)

@@ -7,6 +7,7 @@ node_modules/
 dist/
 data/
 evals/outputs/
+logs/
 .cache/
 .env
 .env.local

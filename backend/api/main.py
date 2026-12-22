@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,7 +14,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.routing import Route
 
@@ -24,11 +27,16 @@ from backend.auth.security import (
     hash_password,
     verify_password,
 )
+from backend.commerce import group_orders as group_service
 from backend.commerce import service as commerce
 from backend.commerce.service import CommerceError
 from backend.db.store import PostgresStore, Store, StoreError
-from backend.guardrails.checks import normalize_allergens, normalize_diet
+from backend.guardrails.checks import GuardrailError, normalize_allergens, normalize_diet
+from backend.logging_config import configure_logging, get_logger, log_event, request_id_var
 from backend.mcp_server.server import build_mcp_bundle
+
+logger = get_logger("api")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 
 
 class EvalTokenRequest(BaseModel):
@@ -79,6 +87,22 @@ class ChatStreamRequest(BaseModel):
 
 class AdvanceOrderRequest(BaseModel):
     target_status: str | None = None
+
+
+class CreateGroupOrderRequest(BaseModel):
+    restaurant_id: str = Field(min_length=1)
+
+
+class AddGroupItemRequest(BaseModel):
+    member_name: str = Field(min_length=1, max_length=60)
+    diet: str = "nonveg"
+    allergens: list[str] = Field(default_factory=list)
+    dish_id: str = Field(min_length=1)
+    quantity: int = Field(default=1, ge=1)
+
+
+class PlaceGroupOrderRequest(BaseModel):
+    confirm_high_value: bool = False
 
 
 def _extract_bearer_token(authorization: str | None) -> str:
@@ -149,11 +173,37 @@ def _require_user(
     return user
 
 
+def _optional_user(
+    authorization: str | None = Header(default=None),
+    store: Store = Depends(_resolve_store),
+) -> dict[str, Any] | None:
+    if not authorization:
+        return None
+    try:
+        claims = decode_access_token(authorization)
+    except AuthError:
+        return None
+    return store.get_user_by_id(claims["sub"])
+
+
+def _group_error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"detail": message, "code": code, "details": details or {}},
+    )
+
+
 def create_app(
     store: Store | None = None,
     llm_caller: LLMCaller | None = None,
 ) -> FastAPI:
     """Create the FastAPI application with an injectable Store and mounted `/mcp`."""
+    configure_logging()
     resolved_store: Store = store if store is not None else PostgresStore()
     mcp_bundle = build_mcp_bundle(resolved_store)
 
@@ -171,13 +221,57 @@ def create_app(
     application.state.mcp_server = mcp_bundle.server
     application.state.llm_caller = llm_caller
 
+    @application.middleware("http")
+    async def structured_logging_middleware(request: Request, call_next: Any) -> Any:
+        incoming_id = (request.headers.get("x-request-id") or "").strip()
+        req_id = incoming_id if _REQUEST_ID_RE.match(incoming_id) else uuid.uuid4().hex[:12]
+        token_ctx = request_id_var.set(req_id)
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            logger.exception(
+                "Unhandled exception during request",
+                extra={
+                    "event": "http.exception",
+                    "fields": {
+                        "method": request.method,
+                        "path": request.url.path,
+                        "duration_ms": duration_ms,
+                        "error_type": type(exc).__name__,
+                    },
+                },
+            )
+            request_id_var.reset(token_ctx)
+            return JSONResponse(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content={"detail": "Internal server error.", "request_id": req_id},
+                headers={"X-Request-ID": req_id},
+            )
+
+        duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        response.headers["X-Request-ID"] = req_id
+        log_event(
+            logger,
+            logging.INFO,
+            "http.request",
+            f"{request.method} {request.url.path} {response.status_code}",
+            method=request.method,
+            path=request.url.path,
+            status_code=response.status_code,
+            duration_ms=duration_ms,
+        )
+        request_id_var.reset(token_ctx)
+        return response
+
     application.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["Mcp-Session-Id", "Mcp-Protocol-Version"],
+        expose_headers=["Mcp-Session-Id", "Mcp-Protocol-Version", "X-Request-ID"],
     )
 
     # Mount /mcp and /mcp/ directly as ASGI Routes so /mcp never 307-redirects to /mcp/.
@@ -521,6 +615,173 @@ def create_app(
             session_id=session_id,
             limit=limit,
         )
+
+    # --- Bonus: Group Orders via Shared Link ---
+
+    @application.post("/api/group-orders", status_code=status.HTTP_201_CREATED)
+    def create_group_order_endpoint(
+        payload: CreateGroupOrderRequest,
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> Any:
+        try:
+            return group_service.create_group_order(repo, user, payload.restaurant_id)
+        except GuardrailError as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                "guardrail.rejected",
+                f"Group order creation rejected: {exc.code}",
+                source="group_orders.create",
+                code=exc.code,
+                user_id=user["id"],
+                restaurant_id=payload.restaurant_id,
+            )
+            return _group_error_response(
+                status.HTTP_400_BAD_REQUEST, exc.code, exc.message, exc.details
+            )
+        except CommerceError as exc:
+            http_code = (
+                status.HTTP_404_NOT_FOUND
+                if exc.code == "RESTAURANT_NOT_FOUND"
+                else status.HTTP_400_BAD_REQUEST
+            )
+            return _group_error_response(http_code, exc.code, exc.message, exc.details)
+
+    @application.get("/api/group-orders/{code}")
+    def get_group_order_endpoint(
+        code: str,
+        viewer: dict[str, Any] | None = Depends(_optional_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> Any:
+        try:
+            return group_service.get_group_order_summary(repo, code, viewer_user=viewer)
+        except CommerceError as exc:
+            http_code = (
+                status.HTTP_404_NOT_FOUND
+                if exc.code in {"GROUP_NOT_FOUND", "RESTAURANT_NOT_FOUND"}
+                else status.HTTP_400_BAD_REQUEST
+            )
+            return _group_error_response(http_code, exc.code, exc.message, exc.details)
+
+    @application.post("/api/group-orders/{code}/items", status_code=status.HTTP_201_CREATED)
+    def add_group_order_item_endpoint(
+        code: str,
+        payload: AddGroupItemRequest,
+        viewer: dict[str, Any] | None = Depends(_optional_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> Any:
+        try:
+            return group_service.add_group_order_item(
+                repo,
+                code,
+                member_name=payload.member_name,
+                diet=payload.diet,
+                allergens=payload.allergens,
+                dish_id=payload.dish_id,
+                quantity=payload.quantity,
+                viewer_user=viewer,
+            )
+        except GuardrailError as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                "guardrail.rejected",
+                f"Group order item rejected: {exc.code}",
+                source="group_orders.add_item",
+                code=exc.code,
+                group_code=code.strip().upper(),
+                dish_id=payload.dish_id,
+                diet=payload.diet,
+            )
+            return _group_error_response(
+                status.HTTP_400_BAD_REQUEST, exc.code, exc.message, exc.details
+            )
+        except CommerceError as exc:
+            if exc.code in {"GROUP_NOT_FOUND", "DISH_NOT_FOUND", "RESTAURANT_NOT_FOUND"}:
+                http_code = status.HTTP_404_NOT_FOUND
+            elif exc.code in {"GROUP_NOT_OPEN", "GROUP_EXPIRED"}:
+                http_code = status.HTTP_409_CONFLICT
+            else:
+                http_code = status.HTTP_400_BAD_REQUEST
+            return _group_error_response(http_code, exc.code, exc.message, exc.details)
+        except ValueError as exc:
+            return _group_error_response(
+                status.HTTP_400_BAD_REQUEST, "INVALID_INPUT", str(exc)
+            )
+
+    @application.delete("/api/group-orders/{code}/items/{item_id}")
+    def delete_group_order_item_endpoint(
+        code: str,
+        item_id: int,
+        viewer: dict[str, Any] | None = Depends(_optional_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> Any:
+        try:
+            return group_service.remove_group_order_item(
+                repo,
+                code,
+                item_id,
+                viewer_user=viewer,
+            )
+        except CommerceError as exc:
+            if exc.code in {"GROUP_NOT_FOUND", "GROUP_ITEM_NOT_FOUND"}:
+                http_code = status.HTTP_404_NOT_FOUND
+            elif exc.code in {"GROUP_NOT_OPEN", "GROUP_EXPIRED"}:
+                http_code = status.HTTP_409_CONFLICT
+            else:
+                http_code = status.HTTP_400_BAD_REQUEST
+            return _group_error_response(http_code, exc.code, exc.message, exc.details)
+
+    @application.post("/api/group-orders/{code}/place")
+    def place_group_order_endpoint(
+        code: str,
+        payload: PlaceGroupOrderRequest | None = None,
+        user: dict[str, Any] = Depends(_require_user),
+        repo: Store = Depends(_resolve_store),
+    ) -> Any:
+        confirm_hv = payload.confirm_high_value if payload is not None else False
+        try:
+            return group_service.place_group_order(
+                repo,
+                user,
+                code,
+                confirm_high_value=confirm_hv,
+            )
+        except GuardrailError as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                "guardrail.rejected",
+                f"Group order placement rejected: {exc.code}",
+                source="group_orders.place",
+                code=exc.code,
+                group_code=code.strip().upper(),
+                user_id=user["id"],
+            )
+            return _group_error_response(
+                status.HTTP_400_BAD_REQUEST, exc.code, exc.message, exc.details
+            )
+        except CommerceError as exc:
+            if exc.code == "FORBIDDEN":
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "guardrail.rejected",
+                    "Non-host attempted to place group order",
+                    source="group_orders.place",
+                    code="FORBIDDEN",
+                    group_code=code.strip().upper(),
+                    user_id=user["id"],
+                )
+                http_code = status.HTTP_403_FORBIDDEN
+            elif exc.code in {"GROUP_NOT_FOUND", "RESTAURANT_NOT_FOUND"}:
+                http_code = status.HTTP_404_NOT_FOUND
+            elif exc.code in {"GROUP_NOT_OPEN", "GROUP_EXPIRED"}:
+                http_code = status.HTTP_409_CONFLICT
+            else:
+                http_code = status.HTTP_400_BAD_REQUEST
+            return _group_error_response(http_code, exc.code, exc.message, exc.details)
 
     return application
 

@@ -10,6 +10,7 @@ import {
   Settings2,
   ShieldCheck,
   ShoppingBag,
+  Users,
   UtensilsCrossed,
   Wallet,
 } from "lucide-react";
@@ -40,6 +41,7 @@ import type {
 import { AuthScreen } from "./AuthScreen";
 import { CartPanel } from "./CartPanel";
 import { ChatPanel } from "./ChatPanel";
+import { GroupOrderModal } from "./GroupOrderModal";
 import { OrdersPanel } from "./OrdersPanel";
 import { ProfileModal } from "./ProfileModal";
 
@@ -48,6 +50,7 @@ export function GenieWorkspace() {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showGroupOrderModal, setShowGroupOrderModal] = useState(false);
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
@@ -489,6 +492,14 @@ export function GenieWorkspace() {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={() => setShowGroupOrderModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-orange-200 bg-orange-50 px-3 py-1.5 text-xs font-bold text-orange-700 transition hover:bg-orange-100"
+            >
+              <Users className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Group Order</span>
+            </button>
+            <button
+              type="button"
               onClick={handleNewChat}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--color-border-subtle)] bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 transition hover:bg-stone-50"
             >
@@ -603,6 +614,15 @@ export function GenieWorkspace() {
             setUser(updated);
             void refreshCart();
           }}
+        />
+      )}
+
+      {showGroupOrderModal && (
+        <GroupOrderModal
+          token={token}
+          city={user.city}
+          defaultRestaurantId={cart?.restaurant?.is_open ? cart.restaurant.id : null}
+          onClose={() => setShowGroupOrderModal(false)}
         />
       )}
     </div>

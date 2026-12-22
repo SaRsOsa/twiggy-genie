@@ -17,6 +17,7 @@ Security & safety model:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncIterator, Callable
@@ -46,7 +47,10 @@ from backend.config import (
     TAX_RATE,
 )
 from backend.db.store import Store
+from backend.logging_config import get_logger, log_event
 from backend.mcp_server.server import build_mcp_bundle
+
+logger = get_logger("agent")
 
 MAX_AGENT_STEPS = 10
 HISTORY_CONTEXT_LIMIT = 16
@@ -718,6 +722,35 @@ async def stream_chat_turn(
                             latest_cart = fresh_cart
                             yield ("cart_update", fresh_cart)
 
+                if blocked_by_gate or is_error:
+                    err_code = str(parsed_result.get("code") or parsed_result.get("error") or "")
+                    if blocked_by_gate or err_code in {
+                        "DIET_VIOLATION",
+                        "ALLERGEN_VIOLATION",
+                        "RESTAURANT_CLOSED",
+                        "HIGH_VALUE_CONFIRM_REQUIRED",
+                        "HIGH_VALUE_SECOND_CONFIRM_REQUIRED",
+                        "CONFIRMATION_TURN_REQUIRED",
+                        "CONFIRMATION_INTENT_REQUIRED",
+                        "NO_PENDING_PREVIEW",
+                        "CONFIRMATION_MISMATCH",
+                        "CONFIRMATION_EXPIRED",
+                        "CONFIRMATION_ALREADY_USED",
+                        "CART_CHANGED",
+                    }:
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "guardrail.rejected",
+                            f"Tool {tool_name} rejected by guardrail: {err_code or 'error'}",
+                            source="agent",
+                            tool_name=tool_name,
+                            code=err_code or "GUARDRAIL_ERROR",
+                            blocked_by_gate=blocked_by_gate,
+                            user_id=user["id"],
+                            session_id=sid,
+                        )
+
                 call_record = {
                     "name": tool_name,
                     "args": tool_args,
@@ -780,6 +813,25 @@ async def stream_chat_turn(
     pending_after = _serialize_pending_confirmation(store, user["id"], session)
     latency_ms = int((time.perf_counter() - started_at) * 1000)
     cost_usd = estimate_cost_usd(total_input_tokens, total_output_tokens)
+
+    log_event(
+        logger,
+        logging.INFO,
+        "agent.turn",
+        "Completed Genie agent turn",
+        session_id=sid,
+        user_id=user["id"],
+        model=active_model,
+        latency_ms=latency_ms,
+        input_tokens=total_input_tokens,
+        output_tokens=total_output_tokens,
+        estimated_cost_usd=cost_usd,
+        tool_count=len(tool_calls_log),
+        error_tool_count=sum(1 for c in tool_calls_log if c["is_error"]),
+        blocked_tool_count=sum(1 for c in tool_calls_log if c["blocked_by_gate"]),
+        has_preview=latest_preview is not None,
+        has_order=placed_order is not None,
+    )
 
     result_obj = AgentTurnResult(
         session_id=sid,

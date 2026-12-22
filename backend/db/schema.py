@@ -147,6 +147,29 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS group_orders (
+    code TEXT PRIMARY KEY,
+    host_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
+    status TEXT NOT NULL DEFAULT 'OPEN'
+        CHECK (status IN ('OPEN', 'PLACED', 'CANCELLED')),
+    expires_at TIMESTAMPTZ NOT NULL,
+    order_id TEXT REFERENCES orders(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS group_order_items (
+    id BIGSERIAL PRIMARY KEY,
+    group_code TEXT NOT NULL REFERENCES group_orders(code) ON DELETE CASCADE,
+    member_name TEXT NOT NULL,
+    diet TEXT NOT NULL DEFAULT 'nonveg'
+        CHECK (diet IN ('veg', 'jain', 'eggetarian', 'nonveg')),
+    allergens TEXT[] NOT NULL DEFAULT '{}',
+    dish_id TEXT NOT NULL REFERENCES dishes(id),
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_restaurants_city ON restaurants(city);
 CREATE INDEX IF NOT EXISTS idx_restaurants_cuisine ON restaurants(cuisine);
 CREATE INDEX IF NOT EXISTS idx_dishes_restaurant ON dishes(restaurant_id);
@@ -158,6 +181,8 @@ CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_user ON chat_messages(user_id, id);
+CREATE INDEX IF NOT EXISTS idx_group_orders_host ON group_orders(host_user_id);
+CREATE INDEX IF NOT EXISTS idx_group_order_items_code ON group_order_items(group_code, id);
 """
 
 
