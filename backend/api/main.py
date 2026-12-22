@@ -644,7 +644,7 @@ def create_app(
         except CommerceError as exc:
             http_code = (
                 status.HTTP_409_CONFLICT
-                if exc.code == "ORDER_CANCELLED"
+                if exc.code in {"ORDER_CANCELLED", "ORDER_DELIVERED"}
                 else status.HTTP_400_BAD_REQUEST
             )
             raise HTTPException(status_code=http_code, detail=exc.message) from exc

@@ -604,7 +604,132 @@ def test_sse_stream_history_and_order_advance(
     # Order advance simulator steps PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED
     order = commerce.place_order(store, user, done_payload["preview"]["confirmation_id"])
     oid = order["order_id"]
-    for expected in ("ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "DELIVERED"):
+    for expected in ("ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"):
         adv = httpx.post(f"{base_url}/api/orders/{oid}/advance", headers=headers, timeout=5.0)
         assert adv.status_code == 200
         assert adv.json()["status"] == expected
+
+    # Advancing past DELIVERED must return 409 Conflict instead of clamping to 200 OK
+    adv_conflict = httpx.post(f"{base_url}/api/orders/{oid}/advance", headers=headers, timeout=5.0)
+    assert adv_conflict.status_code == 409
+
+    # Advancing a CANCELLED order must also return 409 Conflict
+    commerce.add_to_cart(store, user, "D0101", quantity=1)
+    prev_cancel = commerce.preview_order(store, user)
+    order_cancel = commerce.place_order(store, user, prev_cancel["confirmation_id"])
+    commerce.cancel_order(store, user, order_cancel["order_id"], reason="Test cancel")
+    adv_cancelled = httpx.post(
+        f"{base_url}/api/orders/{order_cancel['order_id']}/advance",
+        headers=headers,
+        timeout=5.0,
+    )
+    assert adv_cancelled.status_code == 409
+
+
+def test_slow_llm_does_not_block_event_loop() -> None:
+    store, user = _build_store()
+    llm_started = threading.Event()
+    llm_release = threading.Event()
+
+    def slow_llm(
+        _contents: list[Any],
+        _sys: str,
+        _tools: list[types.FunctionDeclaration],
+        _model: str,
+    ) -> LLMResponse:
+        llm_started.set()
+        llm_release.wait(timeout=2.0)
+        return LLMResponse(parts=[_text_part("Done after slow LLM call.")])
+
+    async def _run() -> tuple[list[float], str]:
+        task = asyncio.create_task(
+            run_chat_turn(
+                store=store,
+                user=user,
+                message="hello",
+                llm_caller=slow_llm,
+            )
+        )
+        # Wait for the worker thread to enter slow_llm while polling loop ticks
+        tick_gaps: list[float] = []
+        last = time.perf_counter()
+        while not llm_started.is_set():
+            await asyncio.sleep(0.005)
+            now = time.perf_counter()
+            tick_gaps.append(now - last)
+            last = now
+
+        # While slow_llm is blocked waiting on llm_release, the event loop stays responsive
+        for _ in range(5):
+            t0 = time.perf_counter()
+            await asyncio.sleep(0.01)
+            tick_gaps.append(time.perf_counter() - t0)
+
+        llm_release.set()
+        result = await task
+        return tick_gaps, result.reply
+
+    tick_gaps, reply = asyncio.run(_run())
+    assert reply == "Done after slow LLM call."
+    assert max(tick_gaps) < 0.1
+
+
+def test_health_stays_responsive_during_slow_llm_turn() -> None:
+    store, user = _build_store()
+    llm_started = threading.Event()
+
+    def slow_llm(
+        _contents: list[Any],
+        _sys: str,
+        _tools: list[types.FunctionDeclaration],
+        _model: str,
+    ) -> LLMResponse:
+        llm_started.set()
+        time.sleep(0.4)
+        return LLMResponse(parts=[_text_part("Finished slow turn.")])
+
+    app = create_app(store=store, llm_caller=slow_llm)
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    base_url = f"http://127.0.0.1:{port}"
+    token = create_access_token(user["id"])
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                if httpx.get(f"{base_url}/health", timeout=0.5).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.05)
+
+        async def _check() -> tuple[int, float, int]:
+            async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
+                # Warm connection pool
+                warm = await client.get("/health")
+                assert warm.status_code == 200
+
+                chat_task = asyncio.create_task(
+                    client.post("/api/chat/stream", json={"message": "hi"}, headers=headers)
+                )
+                while not llm_started.is_set():
+                    await asyncio.sleep(0.005)
+
+                t0 = time.perf_counter()
+                health_resp = await client.get("/health", timeout=1.0)
+                health_elapsed = time.perf_counter() - t0
+
+                chat_resp = await chat_task
+                return health_resp.status_code, health_elapsed, chat_resp.status_code
+
+        health_code, health_elapsed, chat_code = asyncio.run(_check())
+        assert health_code == 200
+        assert health_elapsed < 0.05, f"/health took {health_elapsed * 1000:.1f}ms during LLM call"
+        assert chat_code == 200
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)

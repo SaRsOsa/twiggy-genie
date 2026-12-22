@@ -331,6 +331,9 @@ def test_order_lifecycle_and_cancellation_rules() -> None:
     )
     assert cancelled["status"] == "CANCELLED"
     assert cancelled["can_cancel"] is False
+    with pytest.raises(CommerceError) as exc_cancelled:
+        advance_order(store, order_id)
+    assert exc_cancelled.value.code == "ORDER_CANCELLED"
 
     # Place another order and advance to OUT_FOR_DELIVERY -> cancel rejected
     add_to_cart(store, user_a, "D0001")
@@ -345,6 +348,15 @@ def test_order_lifecycle_and_cancellation_rules() -> None:
     tracked = track_order(store, user_a, order2["order_id"], now=t0)
     assert tracked["status"] == "DELIVERED"
     assert tracked["can_cancel"] is False
+
+    # Advancing past DELIVERED must raise ORDER_DELIVERED instead of clamping
+    with pytest.raises(CommerceError) as exc_deliv:
+        advance_order(store, order2["order_id"])
+    assert exc_deliv.value.code == "ORDER_DELIVERED"
+
+    with pytest.raises(CommerceError) as exc_deliv_target:
+        advance_order(store, order2["order_id"], target_status="DELIVERED")
+    assert exc_deliv_target.value.code == "ORDER_DELIVERED"
 
 
 def test_remove_from_cart_clear_cart_isolation_and_invalidation() -> None:

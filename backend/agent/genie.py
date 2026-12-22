@@ -530,19 +530,31 @@ async def stream_chat_turn(
     caller = llm_caller or _default_gemini_caller()
 
     user_message = (message or "").strip()
-    session = store.get_or_create_chat_session(user["id"], session_id=session_id)
+    session = await asyncio.to_thread(
+        store.get_or_create_chat_session,
+        user["id"],
+        session_id=session_id,
+    )
     sid = session["id"]
 
     # Load prior conversation history BEFORE appending current user message
-    prior_messages = store.list_chat_messages(user["id"], sid, limit=HISTORY_CONTEXT_LIMIT)
+    prior_messages = await asyncio.to_thread(
+        store.list_chat_messages,
+        user["id"],
+        sid,
+        limit=HISTORY_CONTEXT_LIMIT,
+    )
     if not prior_messages and session.get("title") == "New order chat":
         snippet = user_message[:48].strip() or "New order chat"
-        store.update_chat_session(sid, {"title": snippet})
+        await asyncio.to_thread(store.update_chat_session, sid, {"title": snippet})
 
     # Reconcile pending confirmation state against authoritative DB records
-    pending_before = _serialize_pending_confirmation(store, user["id"], session)
+    pending_before = await asyncio.to_thread(
+        _serialize_pending_confirmation, store, user["id"], session
+    )
     if session.get("pending_confirmation_id") and pending_before is None:
-        session = store.update_chat_session(
+        updated_session = await asyncio.to_thread(
+            store.update_chat_session,
             sid,
             {
                 "pending_confirmation_id": None,
@@ -550,10 +562,12 @@ async def stream_chat_turn(
                 "pending_requires_high_value": False,
                 "high_value_ack_confirmation_id": None,
             },
-        ) or session
+        )
+        session = updated_session or session
 
     # Persist incoming user turn
-    store.append_chat_message(
+    await asyncio.to_thread(
+        store.append_chat_message,
         sid,
         user["id"],
         "user",
@@ -561,7 +575,9 @@ async def stream_chat_turn(
         metadata={"confirm_action": bool(confirm_action)},
     )
 
-    recent_orders_summary = build_recent_orders_summary(store, user["id"], limit=3)
+    recent_orders_summary = await asyncio.to_thread(
+        build_recent_orders_summary, store, user["id"], limit=3
+    )
     system_instruction = build_system_instruction(user, recent_orders_summary, pending_before)
     contents: list[Any] = _build_history_contents(prior_messages, user_message)
 
@@ -598,7 +614,13 @@ async def stream_chat_turn(
             ]
 
             for _step in range(MAX_AGENT_STEPS):
-                llm_resp = caller(contents, system_instruction, tool_declarations, active_model)
+                llm_resp = await asyncio.to_thread(
+                    caller,
+                    contents,
+                    system_instruction,
+                    tool_declarations,
+                    active_model,
+                )
                 total_input_tokens += int(llm_resp.input_tokens or 0)
                 total_output_tokens += int(llm_resp.output_tokens or 0)
 
@@ -647,8 +669,8 @@ async def stream_chat_turn(
                                 "from the user (e.g., 'yes', 'confirm', 'haan order kar do') "
                                 "is required before placing an order.",
                             )
-                        elif not pending_conf_id or not _is_confirmation_active(
-                            store, user["id"], pending_conf_id
+                        elif not pending_conf_id or not await asyncio.to_thread(
+                            _is_confirmation_active, store, user["id"], pending_conf_id
                         ):
                             gate_block = _gate_error(
                                 "NO_PENDING_PREVIEW",
@@ -663,7 +685,9 @@ async def stream_chat_turn(
                                 {"expected_confirmation_id": pending_conf_id},
                             )
                         else:
-                            conf_record = store.get_confirmation(pending_conf_id)
+                            conf_record = await asyncio.to_thread(
+                                store.get_confirmation, pending_conf_id
+                            )
                             total_inr = int(
                                 conf_record["total"]
                                 if conf_record is not None
@@ -682,13 +706,15 @@ async def stream_chat_turn(
                                 or hv_ack_set_this_turn
                             ):
                                 hv_ack_set_this_turn = True
-                                session = store.update_chat_session(
+                                updated_session = await asyncio.to_thread(
+                                    store.update_chat_session,
                                     sid,
                                     {
                                         "pending_requires_high_value": True,
                                         "high_value_ack_confirmation_id": pending_conf_id,
                                     },
-                                ) or session
+                                )
+                                session = updated_session or session
                                 gate_block = _gate_error(
                                     "HIGH_VALUE_SECOND_CONFIRM_REQUIRED",
                                     f"Order total ₹{total_inr} exceeds ₹{HIGH_VALUE_THRESHOLD}. "
@@ -719,7 +745,8 @@ async def stream_chat_turn(
                     if not is_error:
                         if tool_name == "add_to_cart":
                             latest_cart = parsed_result
-                            session = store.update_chat_session(
+                            updated_session = await asyncio.to_thread(
+                                store.update_chat_session,
                                 sid,
                                 {
                                     "pending_confirmation_id": None,
@@ -727,14 +754,16 @@ async def stream_chat_turn(
                                     "pending_requires_high_value": False,
                                     "high_value_ack_confirmation_id": None,
                                 },
-                            ) or session
+                            )
+                            session = updated_session or session
                             yield ("cart_update", parsed_result)
                         elif tool_name == "view_cart":
                             latest_cart = parsed_result
                         elif tool_name == "preview_order":
                             preview_called_this_turn = True
                             latest_preview = parsed_result
-                            session = store.update_chat_session(
+                            updated_session = await asyncio.to_thread(
+                                store.update_chat_session,
                                 sid,
                                 {
                                     "pending_confirmation_id": parsed_result.get("confirmation_id"),
@@ -744,10 +773,12 @@ async def stream_chat_turn(
                                     ),
                                     "high_value_ack_confirmation_id": None,
                                 },
-                            ) or session
+                            )
+                            session = updated_session or session
                         elif tool_name == "place_order":
                             placed_order = parsed_result
-                            session = store.update_chat_session(
+                            updated_session = await asyncio.to_thread(
+                                store.update_chat_session,
                                 sid,
                                 {
                                     "pending_confirmation_id": None,
@@ -755,7 +786,8 @@ async def stream_chat_turn(
                                     "pending_requires_high_value": False,
                                     "high_value_ack_confirmation_id": None,
                                 },
-                            ) or session
+                            )
+                            session = updated_session or session
                             fresh_cart_res = await mcp_session.call_tool("view_cart", {})
                             fresh_cart, fresh_err = _parse_mcp_result(fresh_cart_res)
                             if not fresh_err:
@@ -825,15 +857,21 @@ async def stream_chat_turn(
                 and not pending_before["awaiting_second_confirm"]
                 and session.get("pending_confirmation_id") == pending_before["confirmation_id"]
             ):
-                session = store.update_chat_session(
+                updated_session = await asyncio.to_thread(
+                    store.update_chat_session,
                     sid,
                     {"high_value_ack_confirmation_id": pending_before["confirmation_id"]},
-                ) or session
+                )
+                session = updated_session or session
 
             if latest_cart is None:
                 view_res = await mcp_session.call_tool("view_cart", {})
                 view_data, view_err = _parse_mcp_result(view_res)
-                latest_cart = view_data if not view_err else commerce.view_cart(store, user)
+                latest_cart = (
+                    view_data
+                    if not view_err
+                    else await asyncio.to_thread(commerce.view_cart, store, user)
+                )
     except (BaseExceptionGroup, Exception) as exc:
         root_exc = unwrap_exception_group(exc)
         err_code = type(root_exc).__name__
@@ -891,7 +929,9 @@ async def stream_chat_turn(
                 "or budget you're in the mood for!"
             )
 
-    pending_after = _serialize_pending_confirmation(store, user["id"], session)
+    pending_after = await asyncio.to_thread(
+        _serialize_pending_confirmation, store, user["id"], session
+    )
     latency_ms = int((time.perf_counter() - started_at) * 1000)
     cost_usd = estimate_cost_usd(total_input_tokens, total_output_tokens)
 
@@ -940,7 +980,8 @@ async def stream_chat_turn(
         }
         for c in tool_calls_log
     ]
-    store.append_chat_message(
+    await asyncio.to_thread(
+        store.append_chat_message,
         sid,
         user["id"],
         "assistant",

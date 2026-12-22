@@ -231,6 +231,11 @@ def advance_order(
         raise CommerceError("ORDER_NOT_FOUND", f"Order '{order_id}' not found.")
     if order["status"] == "CANCELLED":
         raise CommerceError("ORDER_CANCELLED", "Cannot advance a cancelled order.")
+    if order["status"] == "DELIVERED":
+        raise CommerceError(
+            "ORDER_DELIVERED",
+            "Cannot advance an order that is already delivered.",
+        )
     if target_status is not None:
         if target_status not in ORDER_LIFECYCLE:
             raise CommerceError(
@@ -241,7 +246,12 @@ def advance_order(
         new_status = target_status
     else:
         current_idx = int(order.get("status_step", 0))
-        new_step = min(len(ORDER_LIFECYCLE) - 1, current_idx + 1)
+        if current_idx >= len(ORDER_LIFECYCLE) - 1:
+            raise CommerceError(
+                "ORDER_DELIVERED",
+                "Cannot advance an order that is already delivered.",
+            )
+        new_step = current_idx + 1
         new_status = ORDER_LIFECYCLE[new_step]
     updated = store.update_order(order_id, {"status": new_status, "status_step": new_step})
     return updated or order
